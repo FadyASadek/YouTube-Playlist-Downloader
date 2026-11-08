@@ -268,7 +268,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.video_list_vars.clear()
         
         for index_tuple, entry in entries:
-            title = entry.get('title', f'Video {index_tuple}')
+            title = entry.get('title') or f'Video {index_tuple}'
             if len(title) > 75: title = title[:72] + "..."
             
             base_text = f"{index_tuple:02d} - {title}"
@@ -622,7 +622,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 if not video_url: continue
                 
                 self.current_video_index = video_index
-                title = entry.get('title', f'Video {self.current_video_index}')
+                title = entry.get('title') or f'Video {self.current_video_index}'
                 
                 self.update_ui_safe(self.video_info_label, text=f"Downloading: {title} ({loop_index + 1} / {self.total_selected})")
                 self.log_message(f"Starting: {title}")
