@@ -397,7 +397,6 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.failed_videos = []
     app.skipped_videos = []
     app.disk_full_aborted = False
-    app.used_dirs = set()
     app.total_selected = 0
     app.done_count = 0
     app.worker_count = 0

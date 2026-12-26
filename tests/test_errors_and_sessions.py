@@ -421,32 +421,32 @@ def test_download_one_maps_collected_ydl_errors_to_disk_full_and_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("outcomes", "expect_cleanup", "expect_retry", "expected_dialog_kind", "forbid_all_ok_text"),
+    ("outcomes", "expect_retry", "expected_dialog_kind", "forbid_all_ok_text"),
     [
-        # All ok: cleanup runs, says all downloads completed successfully, no retry prompt
-        (["ok", "ok"], True, False, "showinfo", False),
-        # Some ok + some skipped: NO cleanup, no retry prompt, reports skipped
-        (["ok", "unavailable"], False, False, "showinfo", True),
-        # ALL skipped: NO cleanup, must NOT say "All downloads completed successfully!"
-        (["unavailable", "unavailable"], False, False, "showinfo", True),
-        # Failed + skipped: NO cleanup, retry prompt asks to retry ONLY the failed videos
-        (["ok", "failed", "unavailable"], False, True, "askyesno", True),
-        # Failed only: NO cleanup, retry prompt asks to retry failed
-        (["failed"], False, True, "askyesno", True),
+        # All ok: says all downloads completed successfully, no retry prompt
+        (["ok", "ok"], False, "showinfo", False),
+        # Some ok + some skipped: no retry prompt, reports skipped
+        (["ok", "unavailable"], False, "showinfo", True),
+        # ALL skipped: must NOT say "All downloads completed successfully!"
+        (["unavailable", "unavailable"], False, "showinfo", True),
+        # Failed + skipped: retry prompt asks to retry ONLY the failed videos
+        (["ok", "failed", "unavailable"], True, "askyesno", True),
+        # Failed only: retry prompt asks to retry failed
+        (["failed"], True, "askyesno", True),
     ],
 )
-def test_download_process_session_outcomes_counters_cleanup_and_retry_prompt(
+def test_download_process_session_outcomes_never_delete_foreign_partials(
     monkeypatch,
     tmp_path,
     isolated_env,
     outcomes,
-    expect_cleanup,
     expect_retry,
     expected_dialog_kind,
     forbid_all_ok_text,
 ):
-    part_file = tmp_path / "keep_me.part"
-    part_file.write_bytes(b"partial")
+    foreign_part = tmp_path / "browser-download.iso.part"
+    foreign_bytes = b"foreign-partial-bytes"
+    foreign_part.write_bytes(foreign_bytes)
 
     app = make_headless_app(save_dir=tmp_path, parallel="1")
     monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
@@ -457,13 +457,7 @@ def test_download_process_session_outcomes_counters_cleanup_and_retry_prompt(
         for idx in range(len(outcomes))
     ]
     outcome_by_key = dict(enumerate(outcomes))
-
-    def stub_download_one(key, item, save_dir, quality):
-        with app.dl_cond:
-            app.used_dirs.add(save_dir)
-        return outcome_by_key[key]
-
-    app.download_one = stub_download_one
+    app.download_one = lambda key, item, save_dir, quality: outcome_by_key[key]
 
     retried_entries = []
 
@@ -486,8 +480,8 @@ def test_download_process_session_outcomes_counters_cleanup_and_retry_prompt(
     assert [k for k, _ in app.failed_videos] == expected_failed_keys
     assert [k for k, _ in app.skipped_videos] == expected_skipped_keys
 
-    # Verify cleanup_temp_files side effect on disk
-    assert part_file.exists() is (not expect_cleanup)
+    # Session completion never sweeps foreign .part files regardless of outcome mix
+    assert foreign_part.read_bytes() == foreign_bytes
 
     # Verify dialogs and status label text
     matching_dialogs = [(title, msg) for kind, title, msg in isolated_env.calls if kind == expected_dialog_kind]
@@ -654,13 +648,7 @@ def test_consecutive_start_download_sessions_reset_failed_and_skipped_lists(
     app.fetched_entries = [item_fail, item_skip, item_ok]
 
     outcomes = {0: "failed", 1: "unavailable", 2: "ok"}
-
-    def stub_download_one(key, item, save_dir, quality):
-        with app.dl_cond:
-            app.used_dirs.add(save_dir)
-        return outcomes[key]
-
-    app.download_one = stub_download_one
+    app.download_one = lambda key, item, save_dir, quality: outcomes[key]
 
     # Session 1: 1 failed + 1 unavailable
     app.video_list_vars = {0: FakeVar(True), 1: FakeVar(True), 2: FakeVar(False)}
@@ -670,8 +658,6 @@ def test_consecutive_start_download_sessions_reset_failed_and_skipped_lists(
     assert [k for k, _ in app.skipped_videos] == [1]
 
     # Session 2: 1 ok -> must start clean without carrying over Session 1's failed or skipped items
-    part_file = tmp_path / "stale.part"
-    part_file.write_bytes(b"tmp")
     app.logs.clear()
     app.video_list_vars = {0: FakeVar(False), 1: FakeVar(False), 2: FakeVar(True)}
     app.start_download()
@@ -681,4 +667,3 @@ def test_consecutive_start_download_sessions_reset_failed_and_skipped_lists(
     assert app.skipped_videos == []
     assert app.done_count == 1
     assert any("All downloads completed successfully!" in line for line in app.logs)
-    assert not part_file.exists()

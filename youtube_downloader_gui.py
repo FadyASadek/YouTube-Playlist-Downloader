@@ -1,7 +1,6 @@
 import os
 import sys
 import errno
-import glob
 import shutil
 import threading
 import json
@@ -60,6 +59,15 @@ ensure_ffmpeg_in_path()
 
 # Side files yt-dlp downloads besides the video/audio streams
 AUX_FILE_EXTS = {'.srt', '.vtt', '.json3', '.srv1', '.srv2', '.srv3', '.ttml', '.ass', '.lrc'}
+
+MEDIA_TEMP_EXTS = ('mp4', 'webm', 'mkv', 'm4a', 'mp3', 'opus', 'ogg', 'aac', 'flv', 'mov', '3gp', 'ts')
+_MEDIA_TEMP_EXT_PATTERN = '|'.join(MEDIA_TEMP_EXTS)
+_SUBTITLE_TEMP_EXT_PATTERN = '|'.join(re.escape(ext.lstrip('.')) for ext in sorted(AUX_FILE_EXTS))
+VIDEO_TEMP_SUFFIX_RE = re.compile(
+    rf'(?:(?:f[a-z0-9_-]+\.)?(?:{_MEDIA_TEMP_EXT_PATTERN})|[a-z]{{2,3}}(?:-[a-z0-9_]+)*\.(?:{_SUBTITLE_TEMP_EXT_PATTERN}))'
+    rf'\.(?:part(?:-Frag\d+(?:\.part)?)?|ytdl)',
+    re.IGNORECASE | re.ASCII,
+)
 
 DOWNLOAD_RETRIES = 10
 FRAGMENT_RETRIES = 10
@@ -373,7 +381,6 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.failed_videos = []
         self.skipped_videos = []
         self.disk_full_aborted = False
-        self.used_dirs = set()
         self.total_selected = 0
         self.done_count = 0
         self.worker_count = 0
@@ -596,17 +603,17 @@ class YouTubeDownloaderApp(ctk.CTk):
             pass
         self.on_subs_toggle()
 
-    def cleanup_temp_files(self, save_dir):
-        """Remove leftover .part files and orphaned separate streams from failed downloads."""
-        patterns = ['*.part', '*.ytdl']
+    def cleanup_temp_files(self, output_path):
+        """Remove leftover yt-dlp partial and metadata files belonging to output_path."""
         removed = 0
-        for pattern in patterns:
-            for f in glob.glob(os.path.join(glob.escape(save_dir), pattern)):
-                try:
-                    os.remove(f)
-                    removed += 1
-                except:
-                    pass
+        for suffix, full_path in _iter_video_sidecars(output_path):
+            if not VIDEO_TEMP_SUFFIX_RE.fullmatch(suffix):
+                continue
+            try:
+                os.remove(full_path)
+                removed += 1
+            except OSError:
+                pass
         if removed > 0:
             self.log_message(f"Cleaned up {removed} temporary file(s).")
 
@@ -876,7 +883,6 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.failed_videos = []
                 self.skipped_videos = []
                 self.disk_full_aborted = False
-                self.used_dirs = set()
                 self.total_selected = 0
                 self.done_count = 0
                 self.worker_count = 0
@@ -1129,12 +1135,11 @@ class YouTubeDownloaderApp(ctk.CTk):
                 failed_videos = list(self.failed_videos)
                 skipped_videos = list(self.skipped_videos)
                 total_selected = self.total_selected
-                used_dirs = set(self.used_dirs)
 
             self.refresh_progress()
 
             if not self.cancel_event.is_set():
-                self._report_session_completion(failed_videos, skipped_videos, total_selected, used_dirs)
+                self._report_session_completion(failed_videos, skipped_videos, total_selected)
 
         except Exception as e:
             self.log_message(f"A fatal error occurred: {str(e)}")
@@ -1147,7 +1152,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                     self.job_queue.clear()
             self.reset_ui()
 
-    def _report_session_completion(self, failed_videos, skipped_videos, total_selected, used_dirs):
+    def _report_session_completion(self, failed_videos, skipped_videos, total_selected):
         n_failed = len(failed_videos)
         n_skipped = len(skipped_videos)
         n_ok = max(0, total_selected - n_failed - n_skipped)
@@ -1175,7 +1180,6 @@ class YouTubeDownloaderApp(ctk.CTk):
             return
 
         if n_skipped:
-            # Skip cleanup_temp_files when any video was skipped so unrelated .part files are preserved
             if n_ok == 0:
                 self.log_message(f"No videos downloaded; all {n_skipped} unavailable video(s) were skipped.")
                 self.update_ui_safe(self.video_info_label, text=f"Finished ({n_skipped} skipped).")
@@ -1194,8 +1198,6 @@ class YouTubeDownloaderApp(ctk.CTk):
 
         self.log_message("All downloads completed successfully!")
         self.update_ui_safe(self.video_info_label, text="Completed!")
-        for d in used_dirs:
-            self.cleanup_temp_files(d)
         self.after(0, lambda: messagebox.showinfo("Success", "Download process finished!"))
 
     def check_quality_available(self, quality, entries_to_dl):
@@ -1374,8 +1376,6 @@ class YouTubeDownloaderApp(ctk.CTk):
             # Each queued playlist downloads into its own subfolder
             video_dir = os.path.join(save_dir, item['subdir']) if item['subdir'] else save_dir
             os.makedirs(video_dir, exist_ok=True)
-            with self.dl_cond:
-                self.used_dirs.add(video_dir)
 
             outcome, detail = self._download_media(key, item, video_dir, quality)
             if outcome == 'unavailable':
@@ -1387,6 +1387,9 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.update_video_status(key, "❌", "#d35b58")
                 return outcome
             output_path = detail
+            # Audio Only skips cleanup so a paused video download of the same title stays resumable
+            if "Audio Only" not in quality:
+                self.cleanup_temp_files(output_path)
 
             # Process subtitles & auto-translate to Arabic if requested
             if self.subtitles_var.get() and output_path.lower().endswith(('.mkv', '.mp4')):
