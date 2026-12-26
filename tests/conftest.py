@@ -328,6 +328,36 @@ class LocalMediaServer:
 
         self.add_route(path, serve)
 
+    def add_status_sequence(self, path, statuses, payload=b"", content_type="video/mp4"):
+        """Return HTTP status codes from `statuses` per request (repeating the last one);
+        status 200 sends `payload`."""
+
+        def serve(req, count):
+            code = statuses[min(count - 1, len(statuses) - 1)]
+            if code == 200:
+                req.send_response(200)
+                req.send_header("Content-Type", content_type)
+                req.send_header("Content-Length", str(len(payload)))
+                req.send_header("Connection", "close")
+                req.end_headers()
+                try:
+                    req.wfile.write(payload)
+                except OSError:
+                    pass
+                return
+            body = f"HTTP {code}".encode("ascii")
+            req.send_response(code)
+            req.send_header("Content-Type", "text/plain")
+            req.send_header("Content-Length", str(len(body)))
+            req.send_header("Connection", "close")
+            req.end_headers()
+            try:
+                req.wfile.write(body)
+            except OSError:
+                pass
+
+        self.add_route(path, serve)
+
     def close(self):
         self._httpd.shutdown()
         self._httpd.server_close()
@@ -365,6 +395,8 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.active_progress = {}
     app.active_speed = {}
     app.failed_videos = []
+    app.skipped_videos = []
+    app.disk_full_aborted = False
     app.used_dirs = set()
     app.total_selected = 0
     app.done_count = 0
