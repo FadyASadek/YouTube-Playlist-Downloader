@@ -131,6 +131,19 @@ def sample_media(tmp_path_factory):
         stderr=subprocess.DEVNULL,
     )
 
+    mp4_no_audio = media_dir / "sample_video_only.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an",
+            str(mp4_no_audio),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
     srt_file = media_dir / "embedded.srt"
     srt_file.write_text("1\n00:00:00,000 --> 00:00:00,500\nEmbedded hello line\n", encoding="utf-8")
 
@@ -152,6 +165,8 @@ def sample_media(tmp_path_factory):
     return {
         "mp4_audio_path": mp4_audio,
         "mp4_audio_bytes": mp4_audio.read_bytes(),
+        "mp4_no_audio_path": mp4_no_audio,
+        "mp4_no_audio_bytes": mp4_no_audio.read_bytes(),
         "mkv_with_sub_path": mkv_with_sub,
         "mkv_with_sub_bytes": mkv_with_sub.read_bytes(),
     }

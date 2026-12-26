@@ -154,17 +154,45 @@ def make_folder_name(title):
         name = name[:100].rstrip('. ')
     return name or "Playlist"
 
-def find_subtitle_files(save_dir, index_str, lang):
-    """Find subtitle files yt-dlp wrote for a language, e.g. '.ar.srt', '.ar-orig.srt', '.ar-SA.vtt'.
-    Returns paths ordered by preference: exact code, then '-orig', then other variants; SRT before VTT."""
-    pattern = re.compile(rf'\.{lang}(-[\w-]+)?\.(srt|vtt)$', re.IGNORECASE)
-    matches = [f for f in glob.glob(os.path.join(glob.escape(save_dir), f"{index_str} - *.*")) if pattern.search(f)]
+EMBEDDED_SUBTITLE_SUFFIX_RE = re.compile(r'^(?:(?:ar|en)(?:-[\w-]+)?\.)?(srt|vtt)$', re.IGNORECASE)
 
-    def rank(path):
-        m = pattern.search(path)
-        variant = (m.group(1) or '').lower()
-        return (0 if not variant else 1 if variant == '-orig' else 2, 0 if m.group(2).lower() == 'srt' else 1)
-    return sorted(matches, key=rank)
+def _iter_video_sidecars(video_path):
+    video_dir = os.path.dirname(video_path)
+    prefix = os.path.splitext(os.path.basename(video_path))[0] + '.'
+    try:
+        entries = os.listdir(video_dir or '.')
+    except OSError:
+        return
+    for name in entries:
+        if not name.startswith(prefix):
+            continue
+        full_path = os.path.join(video_dir, name) if video_dir else name
+        if os.path.isfile(full_path):
+            yield name[len(prefix):], full_path
+
+def find_subtitle_files(video_path, lang):
+    """Find subtitle files yt-dlp wrote for a video and language, e.g. '<base>.ar.srt', '<base>.ar-orig.vtt'.
+    Returns paths ordered by preference: exact code, then '-orig', then other variants; SRT before VTT."""
+    suffix_re = re.compile(rf'^{re.escape(lang)}(-[\w-]+)?\.(srt|vtt)$', re.IGNORECASE)
+    matches = []
+    for suffix, full_path in _iter_video_sidecars(video_path):
+        match = suffix_re.match(suffix)
+        if not match:
+            continue
+        variant = (match.group(1) or '').lower()
+        ext = match.group(2).lower()
+        rank = (0 if not variant else 1 if variant == '-orig' else 2, 0 if ext == 'srt' else 1, suffix)
+        matches.append((rank, full_path))
+    matches.sort(key=lambda pair: pair[0])
+    return [path for _, path in matches]
+
+def find_video_subtitle_files(video_path):
+    """Find Arabic, English, and bare sidecar subtitle files belonging to video_path."""
+    return sorted(
+        full_path
+        for suffix, full_path in _iter_video_sidecars(video_path)
+        if EMBEDDED_SUBTITLE_SUFFIX_RE.match(suffix)
+    )
 
 def embed_subtitles_to_video(video_file, subtitle_tracks):
     if not os.path.exists(video_file) or not subtitle_tracks:
@@ -834,12 +862,12 @@ class YouTubeDownloaderApp(ctk.CTk):
             opts['merge_output_format'] = 'mkv'
         elif "Audio Only" in quality:
             opts['format'] = 'bestaudio/best'
+            opts['final_ext'] = 'mp3'
             opts['postprocessors'] = [{
                 'key': 'FFmpegExtractAudio',
                 'preferredcodec': 'mp3',
                 'preferredquality': '192',
             }]
-            opts['outtmpl'] = os.path.join(save_dir, f'{index_str} - %(title)s.mp3')
             
         if self.subtitles_var.get():
             opts['writesubtitles'] = True
@@ -1153,9 +1181,10 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.log_message(f"Starting: {title}")
         self.update_video_status(key, "🔽", "white", extra="0%")
 
-        index_str = str(video_index).zfill(2)
+        output_paths = []
         ydl_opts = self.get_ydl_opts(quality, video_dir, video_index)
         ydl_opts['progress_hooks'] = [self.make_progress_hook(key, '+' in ydl_opts.get('format', ''))]
+        ydl_opts['post_hooks'] = [output_paths.append]
         try:
             if self.cancel_event.is_set():
                 raise CancelDownloadException("Download cancelled by user.")
@@ -1166,77 +1195,70 @@ class YouTubeDownloaderApp(ctk.CTk):
             if self.cancel_event.is_set():
                 raise CancelDownloadException("Download cancelled by user.")
 
-            escaped_dir = glob.escape(video_dir)
-
-            # ignoreerrors hides download failures, so confirm the output actually exists
-            if "Audio Only" in quality:
-                output_matches = glob.glob(os.path.join(escaped_dir, f"{index_str} - *.mp3"))
-            else:
-                output_matches = [f for ext in ('mkv', 'mp4', 'webm')
-                                  for f in glob.glob(os.path.join(escaped_dir, f"{index_str} - *.{ext}"))
-                                  if not f.endswith('.temp_sub.mkv') and not re.search(r'\.f\d+(-\d+)?\.\w+$', f)]
-            if not output_matches:
+            # ignoreerrors hides download failures, so confirm post_hooks reported the exact final file
+            output_path = output_paths[-1] if output_paths else None
+            if not output_path or not os.path.isfile(output_path):
                 raise Exception("Video file was not created (download failed).")
+            if "Audio Only" in quality and not output_path.lower().endswith('.mp3'):
+                raise Exception("Audio conversion to MP3 failed.")
 
             # Process subtitles & auto-translate to Arabic if requested
-            if self.subtitles_var.get():
-                video_matches = [f for f in output_matches if f.endswith(('.mkv', '.mp4'))]
+            if self.subtitles_var.get() and output_path.lower().endswith(('.mkv', '.mp4')):
+                video_file = output_path
+                base_no_ext = os.path.splitext(video_file)[0]
 
-                if video_matches:
-                    video_file = video_matches[0]
-                    base_no_ext = os.path.splitext(video_file)[0]
+                ar_subs = find_subtitle_files(video_file, 'ar')
+                en_subs = find_subtitle_files(video_file, 'en')
 
-                    ar_subs = find_subtitle_files(video_dir, index_str, 'ar')
-                    en_subs = find_subtitle_files(video_dir, index_str, 'en')
+                # If no en_subs file on disk, extract from video stream if already embedded
+                if not en_subs and not ar_subs:
+                    temp_extracted = f"{base_no_ext}.en.srt"
+                    if extract_subtitle_from_video(video_file, temp_extracted):
+                        en_subs = [temp_extracted]
 
-                    # If no en_subs file on disk, extract from video stream if already embedded
-                    if not en_subs and not ar_subs:
-                        temp_extracted = f"{base_no_ext}.en.srt"
-                        if extract_subtitle_from_video(video_file, temp_extracted):
-                            en_subs = [temp_extracted]
+                # Auto-translate to Arabic if requested and no native Arabic
+                target_ar_srt = f"{base_no_ext}.ar.srt"
+                if ("Arabic" in self.sub_lang_var.get()) and not ar_subs and en_subs:
+                    if self.cancel_event.is_set():
+                        raise CancelDownloadException("Download cancelled by user.")
+                    self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
+                    self.update_video_status(key, "⚙️", "white", extra="Translating")
 
-                    # Auto-translate to Arabic if requested and no native Arabic
-                    target_ar_srt = f"{base_no_ext}.ar.srt"
-                    if ("Arabic" in self.sub_lang_var.get()) and not ar_subs and en_subs:
+                    if translate_srt_file(en_subs[0], target_ar_srt, target='ar'):
+                        self.log_message(f"✅ Arabic subtitles created: {os.path.basename(target_ar_srt)}")
+                        ar_subs = [target_ar_srt]
+                        # Also keep a default .srt copy matching video name
+                        try:
+                            shutil.copyfile(target_ar_srt, f"{base_no_ext}.srt")
+                        except Exception:
+                            pass
+                    else:
+                        self.log_message(f"⚠️ Arabic translation failed for {title}.")
+                if "Arabic" in self.sub_lang_var.get() and not ar_subs:
+                    self.log_message(f"⚠️ No Arabic subtitles available for {title} (no Arabic or English captions found).")
+
+                # Embed subtitles into the video container
+                if self.embed_subtitles_var.get() and "Audio Only" not in quality:
+                    tracks = []
+                    if ar_subs:
+                        tracks.append((ar_subs[0], 'ara', 'Arabic (ترجمة عربية)'))
+                    if "Arabic Only" not in self.sub_lang_var.get() and en_subs:
+                        tracks.append((en_subs[0], 'eng', 'English (Original)'))
+
+                    if tracks:
                         if self.cancel_event.is_set():
                             raise CancelDownloadException("Download cancelled by user.")
-                        self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
-                        self.update_video_status(key, "⚙️", "white", extra="Translating")
-
-                        if translate_srt_file(en_subs[0], target_ar_srt, target='ar'):
-                            self.log_message(f"✅ Arabic subtitles created: {os.path.basename(target_ar_srt)}")
-                            ar_subs = [target_ar_srt]
-                            # Also keep a default .srt copy matching video name
-                            try:
-                                shutil.copyfile(target_ar_srt, f"{base_no_ext}.srt")
-                            except Exception:
-                                pass
+                        self.update_video_status(key, "⚙️", "white", extra="Embedding")
+                        if embed_subtitles_to_video(video_file, tracks):
+                            self.log_message(f"✅ Subtitles embedded into: {os.path.basename(video_file)}")
+                            # Tracks now live inside the video, so drop only this video's sidecar subtitle files
+                            for sub_file in find_video_subtitle_files(video_file):
+                                try:
+                                    os.remove(sub_file)
+                                except OSError:
+                                    pass
                         else:
-                            self.log_message(f"⚠️ Arabic translation failed for {title}.")
-                    if "Arabic" in self.sub_lang_var.get() and not ar_subs:
-                        self.log_message(f"⚠️ No Arabic subtitles available for {title} (no Arabic or English captions found).")
-
-                    # Embed subtitles into the video container
-                    if self.embed_subtitles_var.get() and "Audio Only" not in quality:
-                        tracks = []
-                        if ar_subs:
-                            tracks.append((ar_subs[0], 'ara', 'Arabic (ترجمة عربية)'))
-                        if "Arabic Only" not in self.sub_lang_var.get() and en_subs:
-                            tracks.append((en_subs[0], 'eng', 'English (Original)'))
-
-                        if tracks:
-                            if self.cancel_event.is_set():
-                                raise CancelDownloadException("Download cancelled by user.")
-                            self.update_video_status(key, "⚙️", "white", extra="Embedding")
-                            if embed_subtitles_to_video(video_file, tracks):
-                                self.log_message(f"✅ Subtitles embedded into: {os.path.basename(video_file)}")
-                                # Tracks now live inside the video, so drop the separate subtitle files
-                                for sub_file in glob.glob(os.path.join(escaped_dir, f"{index_str} - *.*")):
-                                    if sub_file.lower().endswith(('.srt', '.vtt')):
-                                        try: os.remove(sub_file)
-                                        except OSError: pass
-                            else:
-                                self.log_message(f"⚠️ Failed to embed subtitles for {title}; keeping separate subtitle files.")
+                            self.log_message(f"⚠️ Failed to embed subtitles for {title}; keeping separate subtitle files.")
 
             self.update_video_status(key, "✅", "#2fa572")
             return 'ok'
