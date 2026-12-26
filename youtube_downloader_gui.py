@@ -60,6 +60,11 @@ ensure_ffmpeg_in_path()
 # Side files yt-dlp downloads besides the video/audio streams
 AUX_FILE_EXTS = {'.srt', '.vtt', '.json3', '.srv1', '.srv2', '.srv3', '.ttml', '.ass', '.lrc'}
 
+DOWNLOAD_RETRIES = 10
+FRAGMENT_RETRIES = 10
+SOCKET_TIMEOUT = 30
+RETRY_MAX_SLEEP = 10
+
 def parse_srt(srt_text):
     blocks = re.split(r'\n\s*\n', srt_text.strip())
     subtitles = []
@@ -203,7 +208,8 @@ def embed_subtitles_to_video(video_file, subtitle_tracks):
             except: pass
     return False
 
-class CancelDownloadException(Exception):
+# Subclasses DownloadCancelled so yt-dlp's ignoreerrors does not swallow cancellation
+class CancelDownloadException(yt_dlp.utils.DownloadCancelled):
     pass
 
 class YouTubeDownloaderApp(ctk.CTk):
@@ -594,8 +600,13 @@ class YouTubeDownloaderApp(ctk.CTk):
             messagebox.showerror("Error", "Please enter a valid YouTube URL.")
             return
 
+        with self.dl_cond:
+            downloading = self.is_downloading
+            if not downloading:
+                self.cancel_event.clear()
+
         # While downloading, fetched videos are appended to the list so they can be added to the queue
-        append = self.is_downloading and bool(self.fetched_entries)
+        append = downloading and bool(self.fetched_entries)
         self.fetch_btn.configure(state="disabled")
         self.download_btn.configure(state="disabled")
         if not append:
@@ -610,7 +621,12 @@ class YouTubeDownloaderApp(ctk.CTk):
         if not append:
             self.update_ui_safe(self.video_info_label, text="Extracting Playlist Metadata...")
 
-        ydl_opts_info = {'extract_flat': 'in_playlist', 'quiet': True, 'no_warnings': True}
+        ydl_opts_info = {
+            'extract_flat': 'in_playlist',
+            'quiet': True,
+            'no_warnings': True,
+            'socket_timeout': SOCKET_TIMEOUT,
+        }
         existing = list(self.fetched_entries) if append else []
         # With several URLs (or when adding to an existing list) each playlist gets its own subfolder;
         # a single URL saves directly into the chosen folder
@@ -624,7 +640,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 if not append:
                     self.update_ui_safe(self.video_info_label, text=f"Extracting Playlist Metadata ({url_num}/{len(urls)})...")
                 try:
-                    with yt_dlp.YoutubeDL(ydl_opts_info) as ydl:
+                    with yt_dlp.YoutubeDL(dict(ydl_opts_info)) as ydl:
                         info = ydl.extract_info(url, download=False)
                 except Exception as e:
                     self.log_message(f"Error fetching info for {url}: {str(e)}")
@@ -714,9 +730,12 @@ class YouTubeDownloaderApp(ctk.CTk):
         # A download session is already running: just add to its queue
         with self.dl_cond:
             if self.is_downloading:
+                if self.cancel_event.is_set():
+                    return
                 self.enqueue_jobs_locked(entries_to_download, save_dir, quality)
                 added = True
             else:
+                self.cancel_event.clear()
                 self.is_downloading = True
                 self.workers_enabled = False
                 self.job_queue.clear()
@@ -741,7 +760,6 @@ class YouTubeDownloaderApp(ctk.CTk):
             return
 
         # UI state updates
-        self.cancel_event.clear()
         self.reset_ui()
 
         self.video_prog_bar.set(0)
@@ -770,11 +788,20 @@ class YouTubeDownloaderApp(ctk.CTk):
             threading.Thread(target=self.download_worker, daemon=True).start()
 
     def cancel_download(self):
-        self.cancel_event.set()
         with self.dl_cond:
+            self.cancel_event.set()
             self.job_queue.clear()
+            self.dl_cond.notify_all()
         self.cancel_btn.configure(state="disabled")
+        self.download_btn.configure(state="disabled")
         self.log_message("Cancelling download... Please wait.")
+
+    def wait_before_retry(self, n):
+        delay = min(2 ** n, RETRY_MAX_SLEEP)
+        if self.cancel_event.wait(delay):
+            raise CancelDownloadException("Download cancelled by user.")
+        # Wait already elapsed above; returning 0 stops yt-dlp from sleeping a second time uninterruptibly
+        return 0
 
     def get_ydl_opts(self, quality, save_dir, video_index):
         index_str = str(video_index).zfill(2)
@@ -785,6 +812,15 @@ class YouTubeDownloaderApp(ctk.CTk):
             'continuedl': True,
             'quiet': True,
             'no_warnings': True,
+            'retries': DOWNLOAD_RETRIES,
+            'fragment_retries': FRAGMENT_RETRIES,
+            'skip_unavailable_fragments': False,
+            'socket_timeout': SOCKET_TIMEOUT,
+            'retry_sleep_functions': {
+                'http': self.wait_before_retry,
+                'fragment': self.wait_before_retry,
+                'extractor': self.wait_before_retry,
+            },
         }
 
         if "1080p" in quality:
@@ -930,8 +966,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
     def download_process(self, quality, entries_to_dl):
         """Session controller: runs the pre-checks, then lets worker threads drain the queue."""
-        failed_videos = []
-        used_dirs = set()
+        session_closed = False
         try:
             if not ensure_ffmpeg_in_path():
                 err = ("FFmpeg is not installed or not in PATH!\n\n"
@@ -944,6 +979,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                 return
 
             with self.dl_cond:
+                if self.cancel_event.is_set():
+                    return
                 self.workers_enabled = True
                 self.spawn_workers_locked()
                 # Wait until the queue is drained; jobs may keep being added while we wait
@@ -954,6 +991,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 # Ending the session under the lock means nothing can be queued into a finished session
                 self.is_downloading = False
                 self.workers_enabled = False
+                session_closed = True
                 failed_videos = list(self.failed_videos)
                 used_dirs = set(self.used_dirs)
 
@@ -983,10 +1021,11 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.log_message(f"A fatal error occurred: {str(e)}")
             self.after(0, lambda: messagebox.showerror("Error", f"A fatal error occurred:\n{str(e)}"))
         finally:
-            with self.dl_cond:
-                self.is_downloading = False
-                self.workers_enabled = False
-                self.job_queue.clear()
+            if not session_closed:
+                with self.dl_cond:
+                    self.is_downloading = False
+                    self.workers_enabled = False
+                    self.job_queue.clear()
             self.reset_ui()
 
     def check_quality_available(self, quality, entries_to_dl):
@@ -1017,10 +1056,21 @@ class YouTubeDownloaderApp(ctk.CTk):
         if not check_url:
             return True
 
+        if self.cancel_event.is_set():
+            return False
+
+        quality_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'socket_timeout': SOCKET_TIMEOUT,
+            'retry_sleep_functions': {'extractor': self.wait_before_retry},
+        }
         try:
-            with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl:
+            with yt_dlp.YoutubeDL(quality_opts) as ydl:
                 info = ydl.extract_info(check_url, download=False)
-                formats = info.get('formats', [])
+                if self.cancel_event.is_set():
+                    return False
+                formats = (info or {}).get('formats', [])
 
                 # Find max available video height
                 max_height = 0
@@ -1049,6 +1099,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                     self.log_message(f"⚠️ {requested_height}p not available. Max: {max_height}p. Download stopped.")
                     return False
                 self.log_message(f"✅ Quality check passed: {max_height}p available.")
+        except CancelDownloadException:
+            return False
         except Exception as e:
             self.log_message(f"Could not verify quality: {str(e)}. Proceeding anyway...")
         return True
@@ -1105,8 +1157,14 @@ class YouTubeDownloaderApp(ctk.CTk):
         ydl_opts = self.get_ydl_opts(quality, video_dir, video_index)
         ydl_opts['progress_hooks'] = [self.make_progress_hook(key, '+' in ydl_opts.get('format', ''))]
         try:
+            if self.cancel_event.is_set():
+                raise CancelDownloadException("Download cancelled by user.")
+
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([video_url])
+
+            if self.cancel_event.is_set():
+                raise CancelDownloadException("Download cancelled by user.")
 
             escaped_dir = glob.escape(video_dir)
 
@@ -1140,6 +1198,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                     # Auto-translate to Arabic if requested and no native Arabic
                     target_ar_srt = f"{base_no_ext}.ar.srt"
                     if ("Arabic" in self.sub_lang_var.get()) and not ar_subs and en_subs:
+                        if self.cancel_event.is_set():
+                            raise CancelDownloadException("Download cancelled by user.")
                         self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
                         self.update_video_status(key, "⚙️", "white", extra="Translating")
 
@@ -1165,6 +1225,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                             tracks.append((en_subs[0], 'eng', 'English (Original)'))
 
                         if tracks:
+                            if self.cancel_event.is_set():
+                                raise CancelDownloadException("Download cancelled by user.")
                             self.update_video_status(key, "⚙️", "white", extra="Embedding")
                             if embed_subtitles_to_video(video_file, tracks):
                                 self.log_message(f"✅ Subtitles embedded into: {os.path.basename(video_file)}")
@@ -1192,12 +1254,18 @@ class YouTubeDownloaderApp(ctk.CTk):
 
     def reset_ui(self):
         def _reset():
+            with self.dl_cond:
+                downloading = self.is_downloading
+                cancelling = downloading and self.cancel_event.is_set()
+                cancelled_done = not downloading and self.cancel_event.is_set()
             self.fetch_btn.configure(state="normal")
-            if self.fetched_entries:
-                self.download_btn.configure(state="normal")
-            self.download_btn.configure(text="2. Add to Queue" if self.is_downloading else "2. Download Selected")
-            self.cancel_btn.configure(state="normal" if self.is_downloading and not self.cancel_event.is_set() else "disabled")
-            if self.cancel_event.is_set() and not self.is_downloading:
+            can_download = bool(self.fetched_entries) and not cancelling
+            self.download_btn.configure(
+                state="normal" if can_download else "disabled",
+                text="2. Add to Queue" if downloading else "2. Download Selected",
+            )
+            self.cancel_btn.configure(state="normal" if downloading and not cancelling else "disabled")
+            if cancelled_done:
                 self.video_info_label.configure(text="Cancelled")
         self.after(0, _reset)
 
