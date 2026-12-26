@@ -1,3 +1,5 @@
+import json
+import os
 import threading
 import pytest
 
@@ -178,3 +180,199 @@ def test_done_and_skipped_videos_are_never_redownloaded_on_retry_or_second_sessi
     assert media_server.request_count("/flaky-vid.mp4") == 2
     assert app.done_count == 1
     assert app.failed_videos == []
+
+
+@pytest.mark.parametrize(
+    ("raw_quality", "expected_internal", "expected_label"),
+    [
+        ("1080p (FFmpeg)", "1080p (FFmpeg)", "1080p"),
+        ("720p (FFmpeg)", "720p (FFmpeg)", "720p"),
+        ("480p (FFmpeg)", "480p (FFmpeg)", "480p"),
+        ("Audio Only (MP3)", "Audio Only (MP3)", "Audio (MP3)"),
+        ("1080p (Requires FFmpeg)", "1080p (FFmpeg)", "1080p"),
+        ("1080p", "1080p (FFmpeg)", "1080p"),
+        ("720p", "720p (FFmpeg)", "720p"),
+        ("480p", "480p (FFmpeg)", "480p"),
+        ("Audio (MP3)", "Audio Only (MP3)", "Audio (MP3)"),
+        ("4K Ultra", "720p (FFmpeg)", "720p"),
+        ("", "720p (FFmpeg)", "720p"),
+        (None, "720p (FFmpeg)", "720p"),
+        (1080, "720p (FFmpeg)", "720p"),
+    ],
+)
+def test_quality_label_mapping_both_ways_with_legacy_and_unknown_values(
+    raw_quality, expected_internal, expected_label
+):
+    assert gui.normalize_quality(raw_quality) == expected_internal
+    assert gui.quality_to_label(raw_quality) == expected_label
+    assert gui.label_to_quality(expected_label) == expected_internal
+    assert gui.label_to_quality("Unknown Label") == gui.DEFAULT_QUALITY
+    assert gui.label_to_quality(None) == gui.DEFAULT_QUALITY
+
+
+@pytest.mark.parametrize(
+    ("enabled", "sub_lang", "expected_label"),
+    [
+        (False, "Arabic + English", "Off"),
+        (False, "English Only", "Off"),
+        (True, "Arabic Only", "Arabic"),
+        (True, "English Only", "English"),
+        (True, "Arabic + English", "Arabic + English"),
+        (True, "All Languages", "All languages"),
+        (True, "All languages", "All languages"),
+        (True, "Klingon", "Arabic + English"),
+        (True, None, "Arabic + English"),
+    ],
+)
+def test_subtitle_label_mapping_both_ways_with_unknown_values(enabled, sub_lang, expected_label):
+    assert gui.subtitles_to_label(enabled, sub_lang) == expected_label
+    mapped_enabled, mapped_lang = gui.label_to_subtitles(expected_label, current_sub_lang="English Only")
+    assert mapped_enabled is enabled
+    if enabled:
+        assert mapped_lang == gui.normalize_sub_lang(sub_lang)
+    else:
+        assert mapped_lang == "English Only"
+    assert gui.label_to_subtitles("Unknown Option", current_sub_lang="Arabic Only") == (False, "Arabic Only")
+
+
+@pytest.mark.parametrize(
+    ("stored_payload", "expected_quality", "expected_subtitles", "expected_sub_lang", "expected_parallel"),
+    [
+        # Legacy schema with old quality names
+        (
+            {
+                "quality": "1080p (Requires FFmpeg)",
+                "subtitles": True,
+                "auto_subtitles": False,
+                "embed_subtitles": False,
+                "sub_lang": "Arabic Only",
+                "thumbnails": True,
+                "parallel_downloads": "5",
+            },
+            "1080p (FFmpeg)",
+            True,
+            "Arabic Only",
+            "5",
+        ),
+        # Older short quality label
+        (
+            {"quality": "480p", "subtitles": False, "sub_lang": "English Only", "parallel_downloads": "2"},
+            "480p (FFmpeg)",
+            False,
+            "English Only",
+            "2",
+        ),
+        # Unknown/invalid types fall back cleanly to defaults
+        (
+            {
+                "quality": "8K",
+                "subtitles": "yes",
+                "auto_subtitles": 123,
+                "embed_subtitles": None,
+                "sub_lang": "Mars",
+                "thumbnails": "nope",
+                "parallel_downloads": "99",
+            },
+            "720p (FFmpeg)",
+            False,
+            "Arabic + English",
+            "3",
+        ),
+    ],
+)
+def test_settings_load_and_round_trip_preserves_schema(
+    tmp_path, stored_payload, expected_quality, expected_subtitles, expected_sub_lang, expected_parallel
+):
+    existing_dir = tmp_path / "videos"
+    existing_dir.mkdir()
+    payload = dict(stored_payload)
+    payload["save_dir"] = str(existing_dir)
+    with open(gui.SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(payload, f)
+
+    app = make_headless_app()
+    app.load_settings()
+
+    assert app.save_dir == str(existing_dir)
+    assert app.quality_var.get() == expected_quality
+    assert app.subtitles_var.get() is expected_subtitles
+    assert app.sub_lang_var.get() == expected_sub_lang
+    assert app.parallel_var.get() == expected_parallel
+
+    app.save_settings()
+    with open(gui.SETTINGS_FILE, "r", encoding="utf-8") as f:
+        saved = json.load(f)
+    assert set(saved.keys()) == {
+        "save_dir",
+        "quality",
+        "subtitles",
+        "auto_subtitles",
+        "embed_subtitles",
+        "sub_lang",
+        "thumbnails",
+        "parallel_downloads",
+    }
+    assert saved["save_dir"] == str(existing_dir)
+    assert saved["quality"] == expected_quality
+    assert saved["sub_lang"] == expected_sub_lang
+    assert saved["parallel_downloads"] == expected_parallel
+    # Atomic save must not leave temp files behind
+    settings_dir = os.path.dirname(gui.SETTINGS_FILE)
+    assert [n for n in os.listdir(settings_dir) if n.endswith(".tmp")] == []
+
+
+def test_settings_missing_drive_uses_downloads_in_memory_but_keeps_stored_path_on_disk(
+    monkeypatch, tmp_path
+):
+    missing_dir = str(tmp_path / "unplugged_drive" / "Videos")
+    with open(gui.SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"save_dir": missing_dir, "quality": "720p (FFmpeg)"}, f)
+
+    app = make_headless_app()
+    app.load_settings()
+
+    assert app.save_dir == gui.default_downloads_dir()
+    # Saving another setting keeps the unplugged drive path stored in settings.json
+    app.thumbnail_var.set(True)
+    app.save_settings()
+    with open(gui.SETTINGS_FILE, "r", encoding="utf-8") as f:
+        saved = json.load(f)
+    assert saved["save_dir"] == missing_dir
+    assert saved["thumbnails"] is True
+
+    # Choosing a new folder updates both memory and settings.json
+    chosen = tmp_path / "chosen"
+    chosen.mkdir()
+    monkeypatch.setattr(gui.filedialog, "askdirectory", lambda **kwargs: str(chosen))
+    app.browse_directory()
+    assert app.save_dir == str(chosen)
+    with open(gui.SETTINGS_FILE, "r", encoding="utf-8") as f:
+        saved_after = json.load(f)
+    assert saved_after["save_dir"] == str(chosen)
+
+
+@pytest.mark.parametrize("bad_content", ["{not valid json", "[]", '"just a string"'])
+def test_corrupt_settings_file_falls_back_to_defaults(bad_content):
+    with open(gui.SETTINGS_FILE, "w", encoding="utf-8") as f:
+        f.write(bad_content)
+
+    app = make_headless_app()
+    app.load_settings()
+
+    assert app.save_dir == gui.default_downloads_dir()
+    assert app.quality_var.get() == gui.DEFAULT_QUALITY
+    assert app.subtitles_var.get() is False
+    assert app.sub_lang_var.get() == gui.DEFAULT_SUB_LANG
+    assert app.parallel_var.get() == gui.DEFAULT_PARALLEL
+
+
+def test_log_buffer_bounds_to_1000_lines_without_settings_window():
+    app = make_headless_app()
+    app.log_message = gui.YouTubeDownloaderApp.log_message.__get__(app, gui.YouTubeDownloaderApp)
+
+    for i in range(1150):
+        app.log_message(f"line-{i}")
+
+    assert len(app.log_buffer) == gui.LOG_MAX_LINES == 1000
+    assert app.log_buffer[0] == "line-150"
+    assert app.log_buffer[-1] == "line-1149"

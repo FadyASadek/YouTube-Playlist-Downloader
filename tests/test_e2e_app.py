@@ -50,6 +50,8 @@ def e2e_app(tmp_path_factory):
 
 def _configure_app(app, save_dir):
     app.cancel_event.clear()
+    app.save_dir = str(save_dir)
+    app._stored_save_dir = str(save_dir)
     app.dir_entry.configure(state="normal")
     app.dir_entry.delete(0, tk.END)
     app.dir_entry.insert(0, str(save_dir))
@@ -187,3 +189,43 @@ def test_e2e_app_cancel_during_retry_wait_re_enables_download(
     assert e2e_app.video_info_label.cget("text") == "Cancelled"
     assert e2e_app.download_btn.cget("state") == "normal"
     assert [f for f in os.listdir(out_dir) if f.endswith((".mp4", ".mkv"))] == []
+
+
+def test_e2e_settings_window_reuses_toplevel_and_trims_log_to_1000_lines(e2e_app):
+    e2e_app.log_buffer.clear()
+    e2e_app.log_message("before-open")
+    e2e_app.update()
+
+    e2e_app.open_settings()
+    e2e_app.update()
+    first_window = e2e_app.settings_window
+    assert first_window is not None
+    assert "before-open" in e2e_app.settings_log_box.get("1.0", "end")
+
+    e2e_app.log_message("while-open")
+    e2e_app.update()
+    assert "while-open" in e2e_app.settings_log_box.get("1.0", "end")
+
+    e2e_app.close_settings()
+    e2e_app.update()
+    assert first_window.winfo_exists()
+    assert first_window.state() == "withdrawn"
+
+    for i in range(1050):
+        e2e_app.log_message(f"closed-{i}")
+    e2e_app.update()
+
+    e2e_app.open_settings()
+    e2e_app.update()
+    assert e2e_app.settings_window is first_window
+
+    e2e_app.log_message("after-reopen")
+    e2e_app.update()
+    box_lines = [line for line in e2e_app.settings_log_box.get("1.0", "end").splitlines() if line]
+    assert len(box_lines) == gui.LOG_MAX_LINES == 1000
+    assert box_lines[-1] == "after-reopen"
+    assert "before-open" not in box_lines
+    assert "closed-51" in box_lines
+
+    e2e_app.close_settings()
+    e2e_app.update()

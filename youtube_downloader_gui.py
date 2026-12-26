@@ -8,6 +8,7 @@ import re
 import urllib.request
 import urllib.parse
 import subprocess
+import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -75,6 +76,85 @@ FRAGMENT_RETRIES = 10
 SOCKET_TIMEOUT = 30
 RETRY_MAX_SLEEP = 10
 FORBIDDEN_EXTRA_RETRIES = 2
+LOG_MAX_LINES = 1000
+
+DEFAULT_QUALITY = "720p (FFmpeg)"
+DEFAULT_SUB_LANG = "Arabic + English"
+DEFAULT_PARALLEL = "3"
+VALID_PARALLEL_VALUES = ("1", "2", "3", "4", "5")
+
+QUALITY_OPTIONS = (
+    ("1080p", "1080p (FFmpeg)"),
+    ("720p", "720p (FFmpeg)"),
+    ("480p", "480p (FFmpeg)"),
+    ("Audio (MP3)", "Audio Only (MP3)"),
+)
+_QUALITY_LABEL_TO_INTERNAL = dict(QUALITY_OPTIONS)
+_QUALITY_INTERNAL_TO_LABEL = {internal: label for label, internal in QUALITY_OPTIONS}
+_QUALITY_LEGACY_MAP = {
+    "1080p (Requires FFmpeg)": "1080p (FFmpeg)",
+    "1080p": "1080p (FFmpeg)",
+    "720p": "720p (FFmpeg)",
+    "480p": "480p (FFmpeg)",
+    "Audio (MP3)": "Audio Only (MP3)",
+}
+
+SUBTITLE_OPTIONS = (
+    ("Off", (False, None)),
+    ("Arabic", (True, "Arabic Only")),
+    ("English", (True, "English Only")),
+    ("Arabic + English", (True, "Arabic + English")),
+    ("All languages", (True, "All Languages")),
+)
+_SUBTITLE_LABEL_TO_STATE = dict(SUBTITLE_OPTIONS)
+_SUB_LANG_INTERNAL_TO_LABEL = {
+    internal_lang: label
+    for label, (enabled, internal_lang) in SUBTITLE_OPTIONS
+    if enabled and internal_lang is not None
+}
+_SUB_LANG_LOWER_MAP = {internal.lower(): internal for internal in _SUB_LANG_INTERNAL_TO_LABEL}
+
+def default_downloads_dir():
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+def _coerce_bool(value, default):
+    return value if isinstance(value, bool) else default
+
+def normalize_quality(value):
+    if not isinstance(value, str):
+        return DEFAULT_QUALITY
+    if value in _QUALITY_INTERNAL_TO_LABEL:
+        return value
+    return _QUALITY_LEGACY_MAP.get(value, DEFAULT_QUALITY)
+
+def quality_to_label(internal):
+    return _QUALITY_INTERNAL_TO_LABEL.get(normalize_quality(internal), "720p")
+
+def label_to_quality(label):
+    if not isinstance(label, str):
+        return DEFAULT_QUALITY
+    return _QUALITY_LABEL_TO_INTERNAL.get(label, DEFAULT_QUALITY)
+
+def normalize_sub_lang(value):
+    if not isinstance(value, str):
+        return DEFAULT_SUB_LANG
+    return _SUB_LANG_LOWER_MAP.get(value.strip().lower(), DEFAULT_SUB_LANG)
+
+def subtitles_to_label(enabled, sub_lang):
+    if not enabled:
+        return "Off"
+    return _SUB_LANG_INTERNAL_TO_LABEL.get(normalize_sub_lang(sub_lang), "Arabic + English")
+
+def label_to_subtitles(label, current_sub_lang=DEFAULT_SUB_LANG):
+    fallback_lang = normalize_sub_lang(current_sub_lang)
+    if not isinstance(label, str) or label not in _SUBTITLE_LABEL_TO_STATE:
+        return False, fallback_lang
+    enabled, lang = _SUBTITLE_LABEL_TO_STATE[label]
+    return enabled, (lang if lang is not None else fallback_lang)
+
+def normalize_parallel(value):
+    text = str(value) if isinstance(value, (int, str)) and not isinstance(value, bool) else ""
+    return text if text in VALID_PARALLEL_VALUES else DEFAULT_PARALLEL
 
 ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 ERROR_PREFIX_RE = re.compile(r'^ERROR:\s*', re.IGNORECASE)
@@ -411,6 +491,13 @@ class YouTubeDownloaderApp(ctk.CTk):
         # State variables
         self.cancel_event = threading.Event()
         self.download_thread = None
+        self.save_dir = default_downloads_dir()
+        self._stored_save_dir = None
+        self.log_buffer = deque(maxlen=LOG_MAX_LINES)
+        self.settings_window = None
+        self._settings_open = False
+        self.settings_log_box = None
+        self._settings_log_lines = 0
         self.fetched_entries = []
         self.total_videos = 0
         self.video_list_labels = {}
@@ -473,7 +560,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         # 4. Settings
         ctk.CTkLabel(self.sidebar_frame, text="Settings", font=ctk.CTkFont(weight="bold")).grid(row=7, column=0, sticky="w", padx=20, pady=(10, 5))
         
-        self.quality_var = ctk.StringVar(value="720p")
+        self.quality_var = ctk.StringVar(value=DEFAULT_QUALITY)
         self.quality_menu = ctk.CTkOptionMenu(self.sidebar_frame, variable=self.quality_var, 
                                               values=["1080p (FFmpeg)", "720p (FFmpeg)", "480p (FFmpeg)", "Audio Only (MP3)"],
                                               command=lambda _: self.save_settings())
@@ -484,41 +571,27 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.subs_check.grid(row=9, column=0, sticky="w", padx=20, pady=(5, 2))
         
         self.auto_subtitles_var = ctk.BooleanVar(value=True)
-        self.auto_subs_check = ctk.CTkCheckBox(self.sidebar_frame, text="↳ Auto CC (تلقائي)", variable=self.auto_subtitles_var, 
-                                               font=ctk.CTkFont(size=12), text_color="gray80",
-                                               command=self.save_settings)
-        self.auto_subs_check.grid(row=10, column=0, sticky="w", padx=(35, 20), pady=2)
-        
         self.embed_subtitles_var = ctk.BooleanVar(value=True)
-        self.embed_subs_check = ctk.CTkCheckBox(self.sidebar_frame, text="↳ Embed CC in Video (دمج)", variable=self.embed_subtitles_var, 
-                                                font=ctk.CTkFont(size=12), text_color="gray80",
-                                                command=self.save_settings)
-        self.embed_subs_check.grid(row=11, column=0, sticky="w", padx=(35, 20), pady=2)
 
-        self.sub_lang_var = ctk.StringVar(value="Arabic + English")
+        self.sub_lang_var = ctk.StringVar(value=DEFAULT_SUB_LANG)
         self.sub_lang_menu = ctk.CTkOptionMenu(self.sidebar_frame, variable=self.sub_lang_var,
                                                values=["Arabic + English", "Arabic Only", "English Only", "All Languages"],
                                                height=26, font=ctk.CTkFont(size=12),
                                                command=lambda _: self.save_settings())
-        self.sub_lang_menu.grid(row=12, column=0, sticky="ew", padx=(35, 20), pady=(2, 8))
+        self.sub_lang_menu.grid(row=10, column=0, sticky="ew", padx=(35, 20), pady=(2, 8))
         
         self.thumbnail_var = ctk.BooleanVar(value=False)
-        self.thumb_check = ctk.CTkCheckBox(self.sidebar_frame, text="Embed Thumbnail", variable=self.thumbnail_var, command=self.save_settings)
-        self.thumb_check.grid(row=13, column=0, sticky="w", padx=20, pady=(5, 10))
+        self.parallel_var = ctk.StringVar(value=DEFAULT_PARALLEL)
+        self.parallel_display_var = ctk.StringVar(value=DEFAULT_PARALLEL)
 
-        parallel_frame = ctk.CTkFrame(self.sidebar_frame, fg_color="transparent")
-        parallel_frame.grid(row=14, column=0, sticky="ew", padx=20, pady=(0, 15))
-        ctk.CTkLabel(parallel_frame, text="Parallel downloads:").pack(side="left")
-        self.parallel_var = ctk.StringVar(value="3")
-        self.parallel_menu = ctk.CTkOptionMenu(parallel_frame, variable=self.parallel_var, values=["1", "2", "3", "4", "5"],
-                                               width=60, command=lambda _: self.save_settings())
-        self.parallel_menu.pack(side="right")
+        self.settings_btn = ctk.CTkButton(self.sidebar_frame, text="Settings", command=self.open_settings)
+        self.settings_btn.grid(row=11, column=0, sticky="ew", padx=20, pady=(6, 15))
 
-        self.sidebar_frame.grid_rowconfigure(15, weight=1) # Spacer
+        self.sidebar_frame.grid_rowconfigure(12, weight=1) # Spacer
         
         # 5. Open Folder Button
-        self.open_folder_btn = ctk.CTkButton(self.sidebar_frame, text="📂 Open Folder", command=self.open_folder, fg_color="#2fa572", hover_color="#23855a")
-        self.open_folder_btn.grid(row=16, column=0, sticky="ew", padx=20, pady=(0, 20))
+        self.open_folder_btn = ctk.CTkButton(self.sidebar_frame, text="Open folder", command=self.open_folder, fg_color="#2fa572", hover_color="#23855a")
+        self.open_folder_btn.grid(row=13, column=0, sticky="ew", padx=20, pady=(0, 20))
 
         # --- Main Workspace Frame (Right) ---
         self.main_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -576,13 +649,107 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.playlist_pct_label = ctk.CTkLabel(self.prog_area_frame, text="0%", width=40)
         self.playlist_pct_label.grid(row=2, column=2, padx=(0, 15), pady=10)
 
-        self.stats_label = ctk.CTkLabel(self.prog_area_frame, text="Size: -- | Speed: -- | ETA: --", text_color="gray")
+        self.stats_label = ctk.CTkLabel(self.prog_area_frame, text="", text_color="#a0a6b0")
         self.stats_label.grid(row=3, column=1, pady=(0, 5))
 
-        # Log Area
-        self.log_area = ctk.CTkTextbox(self.main_frame, height=80)
-        self.log_area.grid(row=4, column=0, sticky="ew", pady=(15, 0))
-        self.log_area.configure(state="disabled")
+    def _on_parallel_selected(self, value):
+        self.parallel_var.set(normalize_parallel(value))
+        self.save_settings()
+
+    def open_settings(self):
+        if self.settings_window is None or not self.settings_window.winfo_exists():
+            win = ctk.CTkToplevel(self)
+            win.title("Settings")
+            win.geometry("500x520")
+            win.minsize(440, 420)
+            win.protocol("WM_DELETE_WINDOW", self.close_settings)
+            win.grid_columnconfigure(0, weight=1)
+            win.grid_rowconfigure(2, weight=1)
+
+            options_card = ctk.CTkFrame(win, corner_radius=10)
+            options_card.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 12))
+            options_card.grid_columnconfigure(0, weight=1)
+
+            ctk.CTkLabel(
+                options_card, text="Download options", font=ctk.CTkFont(size=14, weight="bold"), anchor="w"
+            ).grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
+
+            parallel_row = ctk.CTkFrame(options_card, fg_color="transparent")
+            parallel_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+            parallel_row.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                parallel_row, text="Download at the same time", anchor="w"
+            ).grid(row=0, column=0, sticky="w")
+            ctk.CTkLabel(
+                parallel_row, text="Applies to the next download session", text_color="#a0a6b0",
+                font=ctk.CTkFont(size=11), anchor="w"
+            ).grid(row=1, column=0, sticky="w")
+            self.parallel_display_var.set(normalize_parallel(self.parallel_var.get()))
+            ctk.CTkOptionMenu(
+                parallel_row,
+                variable=self.parallel_display_var,
+                values=list(VALID_PARALLEL_VALUES),
+                width=72,
+                command=self._on_parallel_selected,
+            ).grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
+
+            ctk.CTkCheckBox(
+                options_card,
+                text="Use automatic captions when no others exist",
+                variable=self.auto_subtitles_var,
+                command=self.save_settings,
+            ).grid(row=2, column=0, sticky="w", padx=16, pady=6)
+
+            ctk.CTkCheckBox(
+                options_card,
+                text="Put subtitles inside the video file",
+                variable=self.embed_subtitles_var,
+                command=self.save_settings,
+            ).grid(row=3, column=0, sticky="w", padx=16, pady=6)
+
+            ctk.CTkCheckBox(
+                options_card,
+                text="Add the video's picture to the file",
+                variable=self.thumbnail_var,
+                command=self.save_settings,
+            ).grid(row=4, column=0, sticky="w", padx=16, pady=(6, 14))
+
+            ctk.CTkLabel(
+                win, text="Activity log", font=ctk.CTkFont(size=13, weight="bold"), anchor="w"
+            ).grid(row=1, column=0, sticky="ew", padx=20, pady=(4, 4))
+
+            self.settings_log_box = ctk.CTkTextbox(win, state="disabled", wrap="word")
+            self.settings_log_box.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 12))
+
+            footer = ctk.CTkFrame(win, fg_color="transparent")
+            footer.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 16))
+            ctk.CTkButton(footer, text="Close", width=96, command=self.close_settings).pack(side="right")
+
+            self.settings_window = win
+
+        self.parallel_display_var.set(normalize_parallel(self.parallel_var.get()))
+        self._render_log_buffer()
+        self._settings_open = True
+        self.settings_window.deiconify()
+        self.settings_window.lift()
+        self.settings_window.focus_force()
+
+    def close_settings(self):
+        self._settings_open = False
+        if self.settings_window is not None and self.settings_window.winfo_exists():
+            self.settings_window.withdraw()
+
+    def _render_log_buffer(self):
+        if self.settings_log_box is None:
+            return
+        lines = list(self.log_buffer)
+        self.settings_log_box.configure(state="normal")
+        self.settings_log_box.delete("1.0", "end")
+        if lines:
+            self.settings_log_box.insert("end", "\n".join(lines) + "\n")
+            self.settings_log_box.see("end")
+        self.settings_log_box.configure(state="disabled")
+        self._settings_log_lines = len(lines)
 
     def create_context_menu(self):
         self.context_menu = tk.Menu(self, tearoff=0)
@@ -595,64 +762,69 @@ class YouTubeDownloaderApp(ctk.CTk):
     def on_subs_toggle(self):
         is_enabled = self.subtitles_var.get()
         state = "normal" if is_enabled else "disabled"
-        text_color = "gray80" if is_enabled else "gray40"
-        
-        self.auto_subs_check.configure(state=state, text_color=text_color)
-        self.embed_subs_check.configure(state=state, text_color=text_color)
         self.sub_lang_menu.configure(state=state)
         self.save_settings()
 
     def save_settings(self):
         settings = {
-            'save_dir': self.dir_entry.get(),
-            'quality': self.quality_var.get(),
-            'subtitles': self.subtitles_var.get(),
-            'auto_subtitles': self.auto_subtitles_var.get(),
-            'embed_subtitles': self.embed_subtitles_var.get(),
-            'sub_lang': self.sub_lang_var.get(),
-            'thumbnails': self.thumbnail_var.get(),
-            'parallel_downloads': self.parallel_var.get()
+            'save_dir': self._stored_save_dir if self._stored_save_dir is not None else self.save_dir,
+            'quality': normalize_quality(self.quality_var.get()),
+            'subtitles': bool(self.subtitles_var.get()),
+            'auto_subtitles': bool(self.auto_subtitles_var.get()),
+            'embed_subtitles': bool(self.embed_subtitles_var.get()),
+            'sub_lang': normalize_sub_lang(self.sub_lang_var.get()),
+            'thumbnails': bool(self.thumbnail_var.get()),
+            'parallel_downloads': normalize_parallel(self.parallel_var.get()),
         }
+        settings_dir = os.path.dirname(os.path.abspath(SETTINGS_FILE)) or '.'
+        tmp_path = None
         try:
-            with open(SETTINGS_FILE, 'w') as f:
+            os.makedirs(settings_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix='.settings.', suffix='.tmp', dir=settings_dir)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump(settings, f)
-        except:
-            pass
+            os.replace(tmp_path, SETTINGS_FILE)
+        except OSError:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def load_settings(self):
+        self.save_dir = default_downloads_dir()
+        self._stored_save_dir = None
+        settings = {}
         try:
             if os.path.exists(SETTINGS_FILE):
-                with open(SETTINGS_FILE, 'r') as f:
-                    settings = json.load(f)
-                    if 'save_dir' in settings and os.path.exists(settings['save_dir']):
-                        self.dir_entry.configure(state="normal")
-                        self.dir_entry.insert(0, settings['save_dir'])
-                        self.dir_entry.configure(state="readonly")
-                    if 'quality' in settings:
-                        # Migrate old quality names to new labels
-                        quality_migration = {
-                            '1080p (Requires FFmpeg)': '1080p (FFmpeg)',
-                            '1080p': '1080p (FFmpeg)',
-                            '720p': '720p (FFmpeg)',
-                            '480p': '480p (FFmpeg)',
-                        }
-                        q = settings['quality']
-                        self.quality_var.set(quality_migration.get(q, q))
-                    if 'subtitles' in settings:
-                        self.subtitles_var.set(settings['subtitles'])
-                    if 'auto_subtitles' in settings:
-                        self.auto_subtitles_var.set(settings['auto_subtitles'])
-                    if 'embed_subtitles' in settings:
-                        self.embed_subtitles_var.set(settings['embed_subtitles'])
-                    if 'sub_lang' in settings:
-                        self.sub_lang_var.set(settings['sub_lang'])
-                    if 'thumbnails' in settings:
-                        self.thumbnail_var.set(settings['thumbnails'])
-                    if settings.get('parallel_downloads') in ("1", "2", "3", "4", "5"):
-                        self.parallel_var.set(settings['parallel_downloads'])
-        except:
-            pass
-        self.on_subs_toggle()
+                with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    settings = loaded
+        except (OSError, ValueError):
+            settings = {}
+
+        stored_dir = settings.get('save_dir')
+        if isinstance(stored_dir, str) and stored_dir.strip():
+            self._stored_save_dir = stored_dir.strip()
+            if os.path.isdir(self._stored_save_dir):
+                self.save_dir = self._stored_save_dir
+
+        self.quality_var.set(normalize_quality(settings.get('quality', DEFAULT_QUALITY)))
+        self.subtitles_var.set(_coerce_bool(settings.get('subtitles'), False))
+        self.auto_subtitles_var.set(_coerce_bool(settings.get('auto_subtitles'), True))
+        self.embed_subtitles_var.set(_coerce_bool(settings.get('embed_subtitles'), True))
+        self.sub_lang_var.set(normalize_sub_lang(settings.get('sub_lang', DEFAULT_SUB_LANG)))
+        self.thumbnail_var.set(_coerce_bool(settings.get('thumbnails'), False))
+        parallel = normalize_parallel(settings.get('parallel_downloads', DEFAULT_PARALLEL))
+        self.parallel_var.set(parallel)
+        self.parallel_display_var.set(parallel)
+
+        self.dir_entry.configure(state="normal")
+        self.dir_entry.delete(0, tk.END)
+        self.dir_entry.insert(0, self.save_dir)
+        self.dir_entry.configure(state="readonly")
+        self.sub_lang_menu.configure(state="normal" if self.subtitles_var.get() else "disabled")
 
     def cleanup_temp_files(self, output_path):
         """Remove leftover yt-dlp partial and metadata files belonging to output_path."""
@@ -669,11 +841,10 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.log_message(f"Cleaned up {removed} temporary file(s).")
 
     def open_folder(self):
-        save_dir = self.dir_entry.get().strip()
-        if save_dir and os.path.exists(save_dir):
-            os.startfile(save_dir)
+        if self.save_dir and os.path.isdir(self.save_dir):
+            os.startfile(self.save_dir)
         else:
-            messagebox.showerror("Error", "Save directory not set or does not exist.")
+            messagebox.showerror("Error", "Save folder does not exist.")
 
     def select_all(self):
         finished = self.completed_keys | self.skipped_keys
@@ -686,8 +857,10 @@ class YouTubeDownloaderApp(ctk.CTk):
             var.set(False)
 
     def browse_directory(self):
-        dir_path = filedialog.askdirectory()
+        dir_path = filedialog.askdirectory(initialdir=self.save_dir if os.path.isdir(self.save_dir) else None)
         if dir_path:
+            self.save_dir = dir_path
+            self._stored_save_dir = dir_path
             self.dir_entry.configure(state="normal")
             self.dir_entry.delete(0, tk.END)
             self.dir_entry.insert(0, dir_path)
@@ -715,11 +888,24 @@ class YouTubeDownloaderApp(ctk.CTk):
         return urls
 
     def log_message(self, message):
+        lines = str(message).splitlines() or [""]
+
         def _log():
-            self.log_area.configure(state="normal")
-            self.log_area.insert("end", message + "\n")
-            self.log_area.see("end")
-            self.log_area.configure(state="disabled")
+            self.log_buffer.extend(lines)
+            if not self._settings_open or self.settings_log_box is None:
+                return
+            try:
+                self.settings_log_box.configure(state="normal")
+                self.settings_log_box.insert("end", "\n".join(lines) + "\n")
+                self._settings_log_lines += len(lines)
+                overflow = self._settings_log_lines - LOG_MAX_LINES
+                if overflow > 0:
+                    self.settings_log_box.delete("1.0", f"{overflow + 1}.0")
+                    self._settings_log_lines -= overflow
+                self.settings_log_box.see("end")
+                self.settings_log_box.configure(state="disabled")
+            except tk.TclError:
+                pass
         self.after(0, _log)
 
     def populate_video_list(self, items, append=False):
@@ -812,9 +998,6 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.download_btn.configure(state="disabled")
         if not append:
             self.cancel_btn.configure(state="disabled")
-            self.log_area.configure(state="normal")
-            self.log_area.delete('1.0', tk.END)
-            self.log_area.configure(state="disabled")
 
         threading.Thread(target=self.fetch_process, args=(urls, append), daemon=True).start()
 
@@ -902,7 +1085,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.reset_ui()
 
     def start_download(self, specific_entries=None):
-        save_dir = self.dir_entry.get().strip()
+        save_dir = self.save_dir.strip() if isinstance(self.save_dir, str) else ""
 
         if not save_dir:
             messagebox.showerror("Error", "Please select a save directory.")

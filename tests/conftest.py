@@ -43,6 +43,12 @@ class FakeDirEntry(FakeWidget):
     def get(self):
         return self._path
 
+    def delete(self, _start, _end):
+        self._path = ""
+
+    def insert(self, _index, text):
+        self._path = text
+
     def set_path(self, path):
         self._path = path
 
@@ -380,6 +386,13 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
 
     app.cancel_event = threading.Event()
     app.download_thread = None
+    app.save_dir = str(save_dir)
+    app._stored_save_dir = str(save_dir) if save_dir else None
+    app.log_buffer = deque(maxlen=gui.LOG_MAX_LINES)
+    app.settings_window = None
+    app._settings_open = False
+    app.settings_log_box = None
+    app._settings_log_lines = 0
     app.fetched_entries = []
     app.total_videos = 0
     app.video_list_labels = {}
@@ -407,14 +420,15 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
 
     app.dir_entry = FakeDirEntry(str(save_dir))
     app.url_entry = FakeTextbox()
-    app.log_area = FakeTextbox()
     app.quality_var = FakeVar(quality)
     app.subtitles_var = FakeVar(subtitles)
     app.auto_subtitles_var = FakeVar(auto_subtitles)
     app.embed_subtitles_var = FakeVar(embed_subtitles)
     app.sub_lang_var = FakeVar(sub_lang)
+    app.sub_lang_menu = FakeWidget(state="normal")
     app.thumbnail_var = FakeVar(thumbnail)
     app.parallel_var = FakeVar(str(parallel))
+    app.parallel_display_var = FakeVar(str(parallel))
 
     app.fetch_btn = FakeWidget(state="normal")
     app.download_btn = FakeWidget(state="disabled", text="2. Download Selected")
