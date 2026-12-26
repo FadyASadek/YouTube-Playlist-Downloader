@@ -1,5 +1,6 @@
 import os
 import sys
+import errno
 import glob
 import shutil
 import threading
@@ -59,6 +60,110 @@ ensure_ffmpeg_in_path()
 
 # Side files yt-dlp downloads besides the video/audio streams
 AUX_FILE_EXTS = {'.srt', '.vtt', '.json3', '.srv1', '.srv2', '.srv3', '.ttml', '.ass', '.lrc'}
+
+DOWNLOAD_RETRIES = 10
+FRAGMENT_RETRIES = 10
+SOCKET_TIMEOUT = 30
+RETRY_MAX_SLEEP = 10
+FORBIDDEN_EXTRA_RETRIES = 2
+
+ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+ERROR_PREFIX_RE = re.compile(r'^ERROR:\s*', re.IGNORECASE)
+HTTP_403_RE = re.compile(r'\bhttp\s+error\s+403\b', re.IGNORECASE)
+
+DISK_FULL_PHRASES = (
+    "no space left on device",
+    "disk full",
+    "not enough space on the disk",
+)
+
+TRANSIENT_ERROR_PHRASES = (
+    "try again later",
+    "rate-limit",
+    "not a bot",
+    "captcha",
+    "http error",
+    "timed out",
+    "requested format is not available",
+    "premieres in",
+)
+
+PERMANENT_ERROR_PHRASES = (
+    "private video",
+    "video is private",
+    "has been removed",
+    "account associated with this video has been terminated",
+    "copyright claim",
+)
+
+def is_disk_full_error(message):
+    if not message:
+        return False
+    lowered = str(message).lower()
+    return any(phrase in lowered for phrase in DISK_FULL_PHRASES)
+
+def is_http_403_error(message):
+    return bool(message and HTTP_403_RE.search(str(message)))
+
+def get_entry_url(entry):
+    """Return the canonical page URL for an extracted entry so retries re-fetch fresh media URLs."""
+    if not entry:
+        return None
+    if entry.get('_type') in ('url', 'url_transparent'):
+        return entry.get('url') or entry.get('webpage_url')
+    return entry.get('webpage_url') or entry.get('url')
+
+def is_permanent_error(message):
+    """Return True only when message identifies a permanently unavailable video."""
+    if not message:
+        return False
+    lowered = str(message).lower()
+    if any(phrase in lowered for phrase in TRANSIENT_ERROR_PHRASES):
+        return False
+    return any(phrase in lowered for phrase in PERMANENT_ERROR_PHRASES)
+
+def classify_download_errors(errors, fallback="Video file was not created (download failed)."):
+    """Search all collected errors with precedence disk_full > unavailable > http_403 > failed.
+    Returns (kind, first_substantive_error)."""
+    user_message = errors[0] if errors else fallback
+    if any(is_disk_full_error(err) for err in errors):
+        return 'disk_full', user_message
+    if any(is_permanent_error(err) for err in errors):
+        return 'unavailable', user_message
+    if any(is_http_403_error(err) for err in errors):
+        return 'http_403', user_message
+    return 'failed', user_message
+
+class YtdlpErrorCollector:
+    """Per-download yt-dlp logger that collects cleaned errors and mirrors them to stderr."""
+
+    def __init__(self):
+        self.errors = []
+
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        pass
+
+    def error(self, msg):
+        if msg is None:
+            return
+        cleaned = ANSI_ESCAPE_RE.sub('', str(msg).replace('\r', '')).strip()
+        if not cleaned:
+            return
+        cleaned = ERROR_PREFIX_RE.sub('', cleaned).strip()
+        if not cleaned:
+            return
+        self.errors.append(cleaned)
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(f"{cleaned}\n")
+            except OSError:
+                pass
 
 def parse_srt(srt_text):
     blocks = re.split(r'\n\s*\n', srt_text.strip())
@@ -149,17 +254,45 @@ def make_folder_name(title):
         name = name[:100].rstrip('. ')
     return name or "Playlist"
 
-def find_subtitle_files(save_dir, index_str, lang):
-    """Find subtitle files yt-dlp wrote for a language, e.g. '.ar.srt', '.ar-orig.srt', '.ar-SA.vtt'.
-    Returns paths ordered by preference: exact code, then '-orig', then other variants; SRT before VTT."""
-    pattern = re.compile(rf'\.{lang}(-[\w-]+)?\.(srt|vtt)$', re.IGNORECASE)
-    matches = [f for f in glob.glob(os.path.join(glob.escape(save_dir), f"{index_str} - *.*")) if pattern.search(f)]
+EMBEDDED_SUBTITLE_SUFFIX_RE = re.compile(r'^(?:(?:ar|en)(?:-[\w-]+)?\.)?(srt|vtt)$', re.IGNORECASE)
 
-    def rank(path):
-        m = pattern.search(path)
-        variant = (m.group(1) or '').lower()
-        return (0 if not variant else 1 if variant == '-orig' else 2, 0 if m.group(2).lower() == 'srt' else 1)
-    return sorted(matches, key=rank)
+def _iter_video_sidecars(video_path):
+    video_dir = os.path.dirname(video_path)
+    prefix = os.path.splitext(os.path.basename(video_path))[0] + '.'
+    try:
+        entries = os.listdir(video_dir or '.')
+    except OSError:
+        return
+    for name in entries:
+        if not name.startswith(prefix):
+            continue
+        full_path = os.path.join(video_dir, name) if video_dir else name
+        if os.path.isfile(full_path):
+            yield name[len(prefix):], full_path
+
+def find_subtitle_files(video_path, lang):
+    """Find subtitle files yt-dlp wrote for a video and language, e.g. '<base>.ar.srt', '<base>.ar-orig.vtt'.
+    Returns paths ordered by preference: exact code, then '-orig', then other variants; SRT before VTT."""
+    suffix_re = re.compile(rf'^{re.escape(lang)}(-[\w-]+)?\.(srt|vtt)$', re.IGNORECASE)
+    matches = []
+    for suffix, full_path in _iter_video_sidecars(video_path):
+        match = suffix_re.match(suffix)
+        if not match:
+            continue
+        variant = (match.group(1) or '').lower()
+        ext = match.group(2).lower()
+        rank = (0 if not variant else 1 if variant == '-orig' else 2, 0 if ext == 'srt' else 1, suffix)
+        matches.append((rank, full_path))
+    matches.sort(key=lambda pair: pair[0])
+    return [path for _, path in matches]
+
+def find_video_subtitle_files(video_path):
+    """Find Arabic, English, and bare sidecar subtitle files belonging to video_path."""
+    return sorted(
+        full_path
+        for suffix, full_path in _iter_video_sidecars(video_path)
+        if EMBEDDED_SUBTITLE_SUFFIX_RE.match(suffix)
+    )
 
 def embed_subtitles_to_video(video_file, subtitle_tracks):
     if not os.path.exists(video_file) or not subtitle_tracks:
@@ -203,7 +336,8 @@ def embed_subtitles_to_video(video_file, subtitle_tracks):
             except: pass
     return False
 
-class CancelDownloadException(Exception):
+# Subclasses DownloadCancelled so yt-dlp's ignoreerrors does not swallow cancellation
+class CancelDownloadException(yt_dlp.utils.DownloadCancelled):
     pass
 
 class YouTubeDownloaderApp(ctk.CTk):
@@ -237,6 +371,8 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.active_progress = {}
         self.active_speed = {}
         self.failed_videos = []
+        self.skipped_videos = []
+        self.disk_full_aborted = False
         self.used_dirs = set()
         self.total_selected = 0
         self.done_count = 0
@@ -594,8 +730,14 @@ class YouTubeDownloaderApp(ctk.CTk):
             messagebox.showerror("Error", "Please enter a valid YouTube URL.")
             return
 
+        with self.dl_cond:
+            downloading = self.is_downloading
+            if not downloading:
+                self.cancel_event.clear()
+                self.disk_full_aborted = False
+
         # While downloading, fetched videos are appended to the list so they can be added to the queue
-        append = self.is_downloading and bool(self.fetched_entries)
+        append = downloading and bool(self.fetched_entries)
         self.fetch_btn.configure(state="disabled")
         self.download_btn.configure(state="disabled")
         if not append:
@@ -610,7 +752,12 @@ class YouTubeDownloaderApp(ctk.CTk):
         if not append:
             self.update_ui_safe(self.video_info_label, text="Extracting Playlist Metadata...")
 
-        ydl_opts_info = {'extract_flat': 'in_playlist', 'quiet': True, 'no_warnings': True}
+        ydl_opts_info = {
+            'extract_flat': 'in_playlist',
+            'quiet': True,
+            'no_warnings': True,
+            'socket_timeout': SOCKET_TIMEOUT,
+        }
         existing = list(self.fetched_entries) if append else []
         # With several URLs (or when adding to an existing list) each playlist gets its own subfolder;
         # a single URL saves directly into the chosen folder
@@ -624,7 +771,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 if not append:
                     self.update_ui_safe(self.video_info_label, text=f"Extracting Playlist Metadata ({url_num}/{len(urls)})...")
                 try:
-                    with yt_dlp.YoutubeDL(ydl_opts_info) as ydl:
+                    with yt_dlp.YoutubeDL(dict(ydl_opts_info)) as ydl:
                         info = ydl.extract_info(url, download=False)
                 except Exception as e:
                     self.log_message(f"Error fetching info for {url}: {str(e)}")
@@ -714,9 +861,12 @@ class YouTubeDownloaderApp(ctk.CTk):
         # A download session is already running: just add to its queue
         with self.dl_cond:
             if self.is_downloading:
+                if self.cancel_event.is_set():
+                    return
                 self.enqueue_jobs_locked(entries_to_download, save_dir, quality)
                 added = True
             else:
+                self.cancel_event.clear()
                 self.is_downloading = True
                 self.workers_enabled = False
                 self.job_queue.clear()
@@ -724,6 +874,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.active_progress = {}
                 self.active_speed = {}
                 self.failed_videos = []
+                self.skipped_videos = []
+                self.disk_full_aborted = False
                 self.used_dirs = set()
                 self.total_selected = 0
                 self.done_count = 0
@@ -741,7 +893,6 @@ class YouTubeDownloaderApp(ctk.CTk):
             return
 
         # UI state updates
-        self.cancel_event.clear()
         self.reset_ui()
 
         self.video_prog_bar.set(0)
@@ -770,11 +921,20 @@ class YouTubeDownloaderApp(ctk.CTk):
             threading.Thread(target=self.download_worker, daemon=True).start()
 
     def cancel_download(self):
-        self.cancel_event.set()
         with self.dl_cond:
+            self.cancel_event.set()
             self.job_queue.clear()
+            self.dl_cond.notify_all()
         self.cancel_btn.configure(state="disabled")
+        self.download_btn.configure(state="disabled")
         self.log_message("Cancelling download... Please wait.")
+
+    def wait_before_retry(self, n):
+        delay = min(2 ** n, RETRY_MAX_SLEEP)
+        if self.cancel_event.wait(delay):
+            raise CancelDownloadException("Download cancelled by user.")
+        # Wait already elapsed above; returning 0 stops yt-dlp from sleeping a second time uninterruptibly
+        return 0
 
     def get_ydl_opts(self, quality, save_dir, video_index):
         index_str = str(video_index).zfill(2)
@@ -785,6 +945,16 @@ class YouTubeDownloaderApp(ctk.CTk):
             'continuedl': True,
             'quiet': True,
             'no_warnings': True,
+            'color': 'no_color',
+            'retries': DOWNLOAD_RETRIES,
+            'fragment_retries': FRAGMENT_RETRIES,
+            'skip_unavailable_fragments': False,
+            'socket_timeout': SOCKET_TIMEOUT,
+            'retry_sleep_functions': {
+                'http': self.wait_before_retry,
+                'fragment': self.wait_before_retry,
+                'extractor': self.wait_before_retry,
+            },
         }
 
         if "1080p" in quality:
@@ -798,12 +968,12 @@ class YouTubeDownloaderApp(ctk.CTk):
             opts['merge_output_format'] = 'mkv'
         elif "Audio Only" in quality:
             opts['format'] = 'bestaudio/best'
+            opts['final_ext'] = 'mp3'
             opts['postprocessors'] = [{
                 'key': 'FFmpegExtractAudio',
                 'preferredcodec': 'mp3',
                 'preferredquality': '192',
             }]
-            opts['outtmpl'] = os.path.join(save_dir, f'{index_str} - %(title)s.mp3')
             
         if self.subtitles_var.get():
             opts['writesubtitles'] = True
@@ -930,8 +1100,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
     def download_process(self, quality, entries_to_dl):
         """Session controller: runs the pre-checks, then lets worker threads drain the queue."""
-        failed_videos = []
-        used_dirs = set()
+        session_closed = False
         try:
             if not ensure_ffmpeg_in_path():
                 err = ("FFmpeg is not installed or not in PATH!\n\n"
@@ -944,6 +1113,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                 return
 
             with self.dl_cond:
+                if self.cancel_event.is_set():
+                    return
                 self.workers_enabled = True
                 self.spawn_workers_locked()
                 # Wait until the queue is drained; jobs may keep being added while we wait
@@ -954,40 +1125,78 @@ class YouTubeDownloaderApp(ctk.CTk):
                 # Ending the session under the lock means nothing can be queued into a finished session
                 self.is_downloading = False
                 self.workers_enabled = False
+                session_closed = True
                 failed_videos = list(self.failed_videos)
+                skipped_videos = list(self.skipped_videos)
+                total_selected = self.total_selected
                 used_dirs = set(self.used_dirs)
 
             self.refresh_progress()
 
             if not self.cancel_event.is_set():
-                if failed_videos:
-                    self.log_message(f"Completed with {len(failed_videos)} errors.")
-                    self.update_ui_safe(self.video_info_label, text=f"Finished with errors.")
-
-                    def prompt_retry():
-                        if messagebox.askyesno("Retry Failed", f"{len(failed_videos)} video(s) failed to download.\nDo you want to retry downloading them?"):
-                            self.total_videos = len(failed_videos)
-                            self.start_download(specific_entries=failed_videos)
-                        else:
-                            self.reset_ui()
-                    self.after(0, prompt_retry)
-                    return
-                else:
-                    self.log_message("All downloads completed successfully!")
-                    self.update_ui_safe(self.video_info_label, text="Completed!")
-                    for d in used_dirs:
-                        self.cleanup_temp_files(d)
-                    self.after(0, lambda: messagebox.showinfo("Success", "Download process finished!"))
+                self._report_session_completion(failed_videos, skipped_videos, total_selected, used_dirs)
 
         except Exception as e:
             self.log_message(f"A fatal error occurred: {str(e)}")
             self.after(0, lambda: messagebox.showerror("Error", f"A fatal error occurred:\n{str(e)}"))
         finally:
-            with self.dl_cond:
-                self.is_downloading = False
-                self.workers_enabled = False
-                self.job_queue.clear()
+            if not session_closed:
+                with self.dl_cond:
+                    self.is_downloading = False
+                    self.workers_enabled = False
+                    self.job_queue.clear()
             self.reset_ui()
+
+    def _report_session_completion(self, failed_videos, skipped_videos, total_selected, used_dirs):
+        n_failed = len(failed_videos)
+        n_skipped = len(skipped_videos)
+        n_ok = max(0, total_selected - n_failed - n_skipped)
+
+        if n_failed:
+            if n_skipped:
+                self.log_message(f"Completed with {n_failed} error(s) and {n_skipped} unavailable skipped.")
+                self.update_ui_safe(self.video_info_label, text=f"Finished with {n_failed} error(s), {n_skipped} skipped.")
+                prompt_msg = (
+                    f"{n_failed} video(s) failed to download ({n_skipped} unavailable video(s) skipped).\n"
+                    f"Do you want to retry downloading the failed video(s)?"
+                )
+            else:
+                self.log_message(f"Completed with {n_failed} errors.")
+                self.update_ui_safe(self.video_info_label, text="Finished with errors.")
+                prompt_msg = f"{n_failed} video(s) failed to download.\nDo you want to retry downloading them?"
+
+            def prompt_retry():
+                if messagebox.askyesno("Retry Failed", prompt_msg):
+                    self.total_videos = len(failed_videos)
+                    self.start_download(specific_entries=failed_videos)
+                else:
+                    self.reset_ui()
+            self.after(0, prompt_retry)
+            return
+
+        if n_skipped:
+            # Skip cleanup_temp_files when any video was skipped so unrelated .part files are preserved
+            if n_ok == 0:
+                self.log_message(f"No videos downloaded; all {n_skipped} unavailable video(s) were skipped.")
+                self.update_ui_safe(self.video_info_label, text=f"Finished ({n_skipped} skipped).")
+                self.after(0, lambda: messagebox.showinfo(
+                    "No Videos Downloaded",
+                    f"All {n_skipped} selected video(s) were unavailable and skipped.",
+                ))
+            else:
+                self.log_message(f"Completed: {n_ok} downloaded, {n_skipped} unavailable skipped.")
+                self.update_ui_safe(self.video_info_label, text=f"Completed ({n_skipped} skipped).")
+                self.after(0, lambda: messagebox.showinfo(
+                    "Completed",
+                    f"Download finished: {n_ok} downloaded, {n_skipped} unavailable video(s) skipped.",
+                ))
+            return
+
+        self.log_message("All downloads completed successfully!")
+        self.update_ui_safe(self.video_info_label, text="Completed!")
+        for d in used_dirs:
+            self.cleanup_temp_files(d)
+        self.after(0, lambda: messagebox.showinfo("Success", "Download process finished!"))
 
     def check_quality_available(self, quality, entries_to_dl):
         """Before downloading, check if the requested quality actually exists. Returns False to stop."""
@@ -1008,19 +1217,28 @@ class YouTubeDownloaderApp(ctk.CTk):
         # Pick the first valid video to check
         check_url = None
         for _, item in entries_to_dl:
-            e = item['entry']
-            if e:
-                check_url = e.get('url') or e.get('webpage_url')
-                if check_url:
-                    break
+            check_url = get_entry_url(item['entry'])
+            if check_url:
+                break
 
         if not check_url:
             return True
 
+        if self.cancel_event.is_set():
+            return False
+
+        quality_opts = {
+            'quiet': True,
+            'no_warnings': True,
+            'socket_timeout': SOCKET_TIMEOUT,
+            'retry_sleep_functions': {'extractor': self.wait_before_retry},
+        }
         try:
-            with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl:
+            with yt_dlp.YoutubeDL(quality_opts) as ydl:
                 info = ydl.extract_info(check_url, download=False)
-                formats = info.get('formats', [])
+                if self.cancel_event.is_set():
+                    return False
+                formats = (info or {}).get('formats', [])
 
                 # Find max available video height
                 max_height = 0
@@ -1049,6 +1267,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                     self.log_message(f"⚠️ {requested_height}p not available. Max: {max_height}p. Download stopped.")
                     return False
                 self.log_message(f"✅ Quality check passed: {max_height}p available.")
+        except CancelDownloadException:
+            return False
         except Exception as e:
             self.log_message(f"Could not verify quality: {str(e)}. Proceeding anyway...")
         return True
@@ -1065,116 +1285,166 @@ class YouTubeDownloaderApp(ctk.CTk):
 
                 result = self.download_one(key, item, save_dir, quality)
 
+                show_disk_full = False
                 with self.dl_cond:
                     self.active_progress.pop(key, None)
                     self.active_speed.pop(key, None)
                     self.done_count += 1
                     if result == 'failed':
                         self.failed_videos.append((key, item))
-                if result == 'disk_full':
-                    self.after(0, lambda: messagebox.showerror("Disk Error", "Insufficient disk space to continue."))
-                    self.cancel_event.set()
-                    with self.dl_cond:
+                    elif result == 'unavailable':
+                        self.skipped_videos.append((key, item))
+                    elif result == 'disk_full':
+                        if not self.disk_full_aborted:
+                            self.disk_full_aborted = True
+                            show_disk_full = True
+                        self.cancel_event.set()
                         self.job_queue.clear()
+                        self.dl_cond.notify_all()
+                if show_disk_full:
+                    def _notify_disk_full():
+                        self.cancel_btn.configure(state="disabled")
+                        self.download_btn.configure(state="disabled")
+                        messagebox.showerror("Disk Error", "Insufficient disk space to continue.")
+                    self.after(0, _notify_disk_full)
                 self.refresh_progress()
         finally:
             with self.dl_cond:
                 self.worker_count -= 1
                 self.dl_cond.notify_all()
 
-    def download_one(self, key, item, save_dir, quality):
-        """Download and post-process one video. Returns 'ok', 'failed', 'cancelled' or 'disk_full'."""
+    def _download_media(self, key, item, video_dir, quality):
+        """Run yt-dlp with fresh-URL retries on HTTP 403.
+        Returns ('ok', output_path) or (failure_kind, error_message)."""
         entry = item['entry']
-        video_url = (entry.get('url') or entry.get('webpage_url')) if entry else None
+        video_url = get_entry_url(entry)
+        video_index = item['index']
+        title = entry.get('title') or f'Video {video_index}'
+
+        for attempt in range(FORBIDDEN_EXTRA_RETRIES + 1):
+            if self.cancel_event.is_set():
+                raise CancelDownloadException("Download cancelled by user.")
+
+            # YoutubeDL mutates its options dict, so every attempt builds fresh options, hooks, and logger
+            error_collector = YtdlpErrorCollector()
+            output_paths = []
+            ydl_opts = self.get_ydl_opts(quality, video_dir, video_index)
+            ydl_opts['progress_hooks'] = [self.make_progress_hook(key, '+' in ydl_opts.get('format', ''))]
+            ydl_opts['post_hooks'] = [output_paths.append]
+            ydl_opts['logger'] = error_collector
+
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([video_url])
+
+            if self.cancel_event.is_set():
+                raise CancelDownloadException("Download cancelled by user.")
+
+            output_path = output_paths[-1] if output_paths else None
+            if output_path and os.path.isfile(output_path):
+                if "Audio Only" not in quality or output_path.lower().endswith('.mp3'):
+                    return 'ok', output_path
+                fallback = "Audio conversion to MP3 failed."
+            else:
+                fallback = "Video file was not created (download failed)."
+
+            failure_kind, err_msg = classify_download_errors(error_collector.errors, fallback=fallback)
+            if failure_kind == 'http_403' and attempt < FORBIDDEN_EXTRA_RETRIES:
+                self.log_message(
+                    f"HTTP 403 for {title}; retrying with fresh URL ({attempt + 1}/{FORBIDDEN_EXTRA_RETRIES})..."
+                )
+                self.wait_before_retry(attempt)
+                continue
+
+            return ('failed' if failure_kind == 'http_403' else failure_kind), err_msg
+
+    def download_one(self, key, item, save_dir, quality):
+        """Download and post-process one video. Returns 'ok', 'failed', 'unavailable', 'cancelled' or 'disk_full'."""
+        entry = item['entry']
+        video_url = get_entry_url(entry)
         if not video_url:
             self.update_video_status(key, "❌", "#d35b58")
             return 'failed'
-
-        # Each queued playlist downloads into its own subfolder
-        video_dir = os.path.join(save_dir, item['subdir']) if item['subdir'] else save_dir
-        os.makedirs(video_dir, exist_ok=True)
-        with self.dl_cond:
-            self.used_dirs.add(video_dir)
 
         video_index = item['index']
         title = entry.get('title') or f'Video {video_index}'
         self.log_message(f"Starting: {title}")
         self.update_video_status(key, "🔽", "white", extra="0%")
 
-        index_str = str(video_index).zfill(2)
-        ydl_opts = self.get_ydl_opts(quality, video_dir, video_index)
-        ydl_opts['progress_hooks'] = [self.make_progress_hook(key, '+' in ydl_opts.get('format', ''))]
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([video_url])
+            # Each queued playlist downloads into its own subfolder
+            video_dir = os.path.join(save_dir, item['subdir']) if item['subdir'] else save_dir
+            os.makedirs(video_dir, exist_ok=True)
+            with self.dl_cond:
+                self.used_dirs.add(video_dir)
 
-            escaped_dir = glob.escape(video_dir)
-
-            # ignoreerrors hides download failures, so confirm the output actually exists
-            if "Audio Only" in quality:
-                output_matches = glob.glob(os.path.join(escaped_dir, f"{index_str} - *.mp3"))
-            else:
-                output_matches = [f for ext in ('mkv', 'mp4', 'webm')
-                                  for f in glob.glob(os.path.join(escaped_dir, f"{index_str} - *.{ext}"))
-                                  if not f.endswith('.temp_sub.mkv') and not re.search(r'\.f\d+(-\d+)?\.\w+$', f)]
-            if not output_matches:
-                raise Exception("Video file was not created (download failed).")
+            outcome, detail = self._download_media(key, item, video_dir, quality)
+            if outcome == 'unavailable':
+                self.log_message(f"Skipped (unavailable): {title} — {detail}")
+                self.update_video_status(key, "⏭️", "gray", extra="Skipped")
+                return 'unavailable'
+            if outcome != 'ok':
+                self.log_message(f"Error downloading {title}: {detail}")
+                self.update_video_status(key, "❌", "#d35b58")
+                return outcome
+            output_path = detail
 
             # Process subtitles & auto-translate to Arabic if requested
-            if self.subtitles_var.get():
-                video_matches = [f for f in output_matches if f.endswith(('.mkv', '.mp4'))]
+            if self.subtitles_var.get() and output_path.lower().endswith(('.mkv', '.mp4')):
+                video_file = output_path
+                base_no_ext = os.path.splitext(video_file)[0]
 
-                if video_matches:
-                    video_file = video_matches[0]
-                    base_no_ext = os.path.splitext(video_file)[0]
+                ar_subs = find_subtitle_files(video_file, 'ar')
+                en_subs = find_subtitle_files(video_file, 'en')
 
-                    ar_subs = find_subtitle_files(video_dir, index_str, 'ar')
-                    en_subs = find_subtitle_files(video_dir, index_str, 'en')
+                # If no en_subs file on disk, extract from video stream if already embedded
+                if not en_subs and not ar_subs:
+                    temp_extracted = f"{base_no_ext}.en.srt"
+                    if extract_subtitle_from_video(video_file, temp_extracted):
+                        en_subs = [temp_extracted]
 
-                    # If no en_subs file on disk, extract from video stream if already embedded
-                    if not en_subs and not ar_subs:
-                        temp_extracted = f"{base_no_ext}.en.srt"
-                        if extract_subtitle_from_video(video_file, temp_extracted):
-                            en_subs = [temp_extracted]
+                # Auto-translate to Arabic if requested and no native Arabic
+                target_ar_srt = f"{base_no_ext}.ar.srt"
+                if ("Arabic" in self.sub_lang_var.get()) and not ar_subs and en_subs:
+                    if self.cancel_event.is_set():
+                        raise CancelDownloadException("Download cancelled by user.")
+                    self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
+                    self.update_video_status(key, "⚙️", "white", extra="Translating")
 
-                    # Auto-translate to Arabic if requested and no native Arabic
-                    target_ar_srt = f"{base_no_ext}.ar.srt"
-                    if ("Arabic" in self.sub_lang_var.get()) and not ar_subs and en_subs:
-                        self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
-                        self.update_video_status(key, "⚙️", "white", extra="Translating")
+                    if translate_srt_file(en_subs[0], target_ar_srt, target='ar'):
+                        self.log_message(f"✅ Arabic subtitles created: {os.path.basename(target_ar_srt)}")
+                        ar_subs = [target_ar_srt]
+                        # Also keep a default .srt copy matching video name
+                        try:
+                            shutil.copyfile(target_ar_srt, f"{base_no_ext}.srt")
+                        except Exception:
+                            pass
+                    else:
+                        self.log_message(f"⚠️ Arabic translation failed for {title}.")
+                if "Arabic" in self.sub_lang_var.get() and not ar_subs:
+                    self.log_message(f"⚠️ No Arabic subtitles available for {title} (no Arabic or English captions found).")
 
-                        if translate_srt_file(en_subs[0], target_ar_srt, target='ar'):
-                            self.log_message(f"✅ Arabic subtitles created: {os.path.basename(target_ar_srt)}")
-                            ar_subs = [target_ar_srt]
-                            # Also keep a default .srt copy matching video name
-                            try:
-                                shutil.copyfile(target_ar_srt, f"{base_no_ext}.srt")
-                            except Exception:
-                                pass
+                # Embed subtitles into the video container
+                if self.embed_subtitles_var.get() and "Audio Only" not in quality:
+                    tracks = []
+                    if ar_subs:
+                        tracks.append((ar_subs[0], 'ara', 'Arabic (ترجمة عربية)'))
+                    if "Arabic Only" not in self.sub_lang_var.get() and en_subs:
+                        tracks.append((en_subs[0], 'eng', 'English (Original)'))
+
+                    if tracks:
+                        if self.cancel_event.is_set():
+                            raise CancelDownloadException("Download cancelled by user.")
+                        self.update_video_status(key, "⚙️", "white", extra="Embedding")
+                        if embed_subtitles_to_video(video_file, tracks):
+                            self.log_message(f"✅ Subtitles embedded into: {os.path.basename(video_file)}")
+                            # Tracks now live inside the video, so drop only this video's sidecar subtitle files
+                            for sub_file in find_video_subtitle_files(video_file):
+                                try:
+                                    os.remove(sub_file)
+                                except OSError:
+                                    pass
                         else:
-                            self.log_message(f"⚠️ Arabic translation failed for {title}.")
-                    if "Arabic" in self.sub_lang_var.get() and not ar_subs:
-                        self.log_message(f"⚠️ No Arabic subtitles available for {title} (no Arabic or English captions found).")
-
-                    # Embed subtitles into the video container
-                    if self.embed_subtitles_var.get() and "Audio Only" not in quality:
-                        tracks = []
-                        if ar_subs:
-                            tracks.append((ar_subs[0], 'ara', 'Arabic (ترجمة عربية)'))
-                        if "Arabic Only" not in self.sub_lang_var.get() and en_subs:
-                            tracks.append((en_subs[0], 'eng', 'English (Original)'))
-
-                        if tracks:
-                            self.update_video_status(key, "⚙️", "white", extra="Embedding")
-                            if embed_subtitles_to_video(video_file, tracks):
-                                self.log_message(f"✅ Subtitles embedded into: {os.path.basename(video_file)}")
-                                # Tracks now live inside the video, so drop the separate subtitle files
-                                for sub_file in glob.glob(os.path.join(escaped_dir, f"{index_str} - *.*")):
-                                    if sub_file.lower().endswith(('.srt', '.vtt')):
-                                        try: os.remove(sub_file)
-                                        except OSError: pass
-                            else:
-                                self.log_message(f"⚠️ Failed to embed subtitles for {title}; keeping separate subtitle files.")
+                            self.log_message(f"⚠️ Failed to embed subtitles for {title}; keeping separate subtitle files.")
 
             self.update_video_status(key, "✅", "#2fa572")
             return 'ok'
@@ -1186,18 +1456,27 @@ class YouTubeDownloaderApp(ctk.CTk):
             err_msg = str(e)
             self.log_message(f"Error downloading {title}: {err_msg}")
             self.update_video_status(key, "❌", "#d35b58")
-            if "No space left on device" in err_msg or "disk full" in err_msg.lower():
+            if (isinstance(e, OSError) and e.errno == errno.ENOSPC) or is_disk_full_error(err_msg):
                 return 'disk_full'
             return 'failed'
 
     def reset_ui(self):
         def _reset():
+            with self.dl_cond:
+                downloading = self.is_downloading
+                cancelling = downloading and self.cancel_event.is_set()
+                disk_full_done = not downloading and self.disk_full_aborted
+                cancelled_done = not downloading and self.cancel_event.is_set() and not self.disk_full_aborted
             self.fetch_btn.configure(state="normal")
-            if self.fetched_entries:
-                self.download_btn.configure(state="normal")
-            self.download_btn.configure(text="2. Add to Queue" if self.is_downloading else "2. Download Selected")
-            self.cancel_btn.configure(state="normal" if self.is_downloading and not self.cancel_event.is_set() else "disabled")
-            if self.cancel_event.is_set() and not self.is_downloading:
+            can_download = bool(self.fetched_entries) and not cancelling
+            self.download_btn.configure(
+                state="normal" if can_download else "disabled",
+                text="2. Add to Queue" if downloading else "2. Download Selected",
+            )
+            self.cancel_btn.configure(state="normal" if downloading and not cancelling else "disabled")
+            if disk_full_done:
+                self.video_info_label.configure(text="Stopped: Disk is full")
+            elif cancelled_done:
                 self.video_info_label.configure(text="Cancelled")
         self.after(0, _reset)
 
