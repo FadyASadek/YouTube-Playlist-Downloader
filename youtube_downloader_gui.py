@@ -358,6 +358,44 @@ class DownloadOptions:
     sub_lang: str = "Arabic + English"
     thumbnails: bool = False
 
+VIDEO_STATUS_STYLES = {
+    'waiting': ("Waiting", "#a0a6b0"),
+    'downloading': ("Downloading", "#64b5f6"),
+    'processing': ("Processing", "#d0d4dc"),
+    'translating': ("Translating", "#d0d4dc"),
+    'embedding': ("Embedding", "#d0d4dc"),
+    'done': ("Done", "#4cd98b"),
+    'failed': ("Failed", "#f0716e"),
+    'skipped': ("Skipped", "#a0a6b0"),
+    'cancelled': ("Cancelled", "#e0b050"),
+}
+
+def format_video_status(status, percent=None):
+    label, color = VIDEO_STATUS_STYLES[status]
+    if status == 'downloading' and percent is not None:
+        clamped = max(0, min(100, int(round(percent * 100))))
+        return f"{clamped}%", color
+    return label, color
+
+def format_speed(speed):
+    if not speed:
+        return ""
+    if speed < 1024:
+        return f"{speed:.0f} B/s"
+    if speed < 1024 ** 2:
+        return f"{speed / 1024:.1f} KB/s"
+    return f"{speed / (1024 ** 2):.1f} MB/s"
+
+def format_footer_stats(done, total, failed=0, skipped=0, speed=0, downloading=False):
+    parts = [f"{done} of {total} done"]
+    if failed > 0:
+        parts.append(f"{failed} failed")
+    if skipped > 0:
+        parts.append(f"{skipped} skipped")
+    if downloading and speed > 0:
+        parts.append(format_speed(speed))
+    return " · ".join(parts)
+
 class YouTubeDownloaderApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -375,10 +413,13 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.download_thread = None
         self.fetched_entries = []
         self.total_videos = 0
-        self.playlist_estimated_size = "Unknown"
         self.video_list_labels = {}
         self.video_list_titles = {}
         self.video_list_vars = {}
+        self.video_list_checks = {}
+        self.row_status = {}
+        self.completed_keys = set()
+        self.skipped_keys = set()
 
         # Parallel download queue (shared with worker threads, guarded by dl_cond)
         self.dl_cond = threading.Condition()
@@ -635,8 +676,10 @@ class YouTubeDownloaderApp(ctk.CTk):
             messagebox.showerror("Error", "Save directory not set or does not exist.")
 
     def select_all(self):
-        for var in self.video_list_vars.values():
-            var.set(True)
+        finished = self.completed_keys | self.skipped_keys
+        for key, var in self.video_list_vars.items():
+            if key not in finished:
+                var.set(True)
 
     def deselect_all(self):
         for var in self.video_list_vars.values():
@@ -686,6 +729,10 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.video_list_labels.clear()
             self.video_list_titles.clear()
             self.video_list_vars.clear()
+            self.video_list_checks.clear()
+            self.row_status.clear()
+            self.completed_keys.clear()
+            self.skipped_keys.clear()
             self._list_grid_row = 0
             self._list_last_playlist = None
 
@@ -696,7 +743,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             if show_headers and item['playlist'] != self._list_last_playlist:
                 self._list_last_playlist = item['playlist']
-                ctk.CTkLabel(self.video_list_frame, text=f"📁 {item['playlist']}", anchor="w",
+                ctk.CTkLabel(self.video_list_frame, text=item['playlist'], anchor="w",
                              font=ctk.CTkFont(weight="bold")).grid(row=self._list_grid_row, column=0, sticky="ew", pady=(8, 2), padx=5)
                 self._list_grid_row += 1
 
@@ -711,35 +758,41 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             var = ctk.BooleanVar(value=True)
             self.video_list_vars[key] = var
+            self.row_status[key] = 'waiting'
 
             chk = ctk.CTkCheckBox(row_frame, text="", variable=var, width=24)
             chk.pack(side="left")
 
-            lbl = ctk.CTkLabel(row_frame, text=f"⏳ {base_text}", anchor="w")
+            waiting_text, waiting_color = format_video_status('waiting')
+            lbl = ctk.CTkLabel(row_frame, text=f"{base_text}   {waiting_text}", anchor="w", text_color=waiting_color)
             lbl.pack(side="left", fill="x", expand=True)
 
+            self.video_list_checks[key] = chk
             self.video_list_labels[key] = lbl
             self.video_list_titles[key] = base_text
 
-    def update_video_status(self, key, status_icon, color=None, extra=""):
+    def update_video_status(self, key, status, percent=None):
+        status_text, color = format_video_status(status, percent)
+
         def _update():
-            if key in self.video_list_labels:
-                lbl = self.video_list_labels[key]
+            if key not in self.video_list_titles:
+                return
+            self.row_status[key] = status
+            if status in ('done', 'skipped'):
+                var = self.video_list_vars.get(key)
+                if var is not None:
+                    var.set(False)
+                chk = self.video_list_checks.get(key)
+                if chk is not None:
+                    chk.configure(state="disabled")
+            lbl = self.video_list_labels.get(key)
+            if lbl is not None:
                 base_text = self.video_list_titles.get(key, "")
-                extra_text = f"{extra}  " if extra else ""
-                lbl.configure(text=f"{status_icon} {extra_text}{base_text}")
-                if color:
-                    lbl.configure(text_color=color)
+                lbl.configure(text=f"{base_text}   {status_text}", text_color=color)
         self.after(0, _update)
 
     def update_ui_safe(self, widget, **kwargs):
         self.after(0, lambda: widget.configure(**kwargs))
-        
-    def update_progress_safe(self, bar, value, label, text):
-        def _update():
-            bar.set(value)
-            label.configure(text=text)
-        self.after(0, _update)
 
     def start_fetch(self):
         urls = self.get_urls()
@@ -855,6 +908,11 @@ class YouTubeDownloaderApp(ctk.CTk):
             messagebox.showerror("Error", "Please select a save directory.")
             return
 
+        with self.dl_cond:
+            finished_keys = self.completed_keys | self.skipped_keys
+            downloading_now = self.is_downloading
+            queued_now = set(self.queued_keys)
+
         entries_to_download = []
         if specific_entries is None:
             if not self.fetched_entries:
@@ -862,16 +920,23 @@ class YouTubeDownloaderApp(ctk.CTk):
                 return
 
             for item in self.fetched_entries:
-                var = self.video_list_vars.get(item['key'])
+                key = item['key']
+                var = self.video_list_vars.get(key)
+                if key in finished_keys:
+                    continue
                 # Videos already in the running queue are not added twice
-                if var and var.get() and not (self.is_downloading and item['key'] in self.queued_keys):
-                    entries_to_download.append((item['key'], item))
+                if var and var.get() and not (downloading_now and key in queued_now):
+                    entries_to_download.append((key, item))
 
             if not entries_to_download:
                 messagebox.showerror("Error", "No new videos selected for download.")
                 return
         else:
-            entries_to_download = specific_entries
+            entries_to_download = [
+                (key, item) for key, item in specific_entries if key not in finished_keys
+            ]
+            if not entries_to_download:
+                return
 
         options = self.snapshot_download_options()
 
@@ -901,7 +966,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 added = False
 
         for key, _ in entries_to_download:
-            self.update_video_status(key, "⏳")
+            self.update_video_status(key, 'waiting')
 
         if added:
             self.log_message(f"Added {len(entries_to_download)} video(s) to the download queue.")
@@ -949,8 +1014,11 @@ class YouTubeDownloaderApp(ctk.CTk):
     def cancel_download(self):
         with self.dl_cond:
             self.cancel_event.set()
+            cancelled_keys = [key for key, *_ in self.job_queue]
             self.job_queue.clear()
             self.dl_cond.notify_all()
+        for key in cancelled_keys:
+            self.update_video_status(key, 'cancelled')
         self.cancel_btn.configure(state="disabled")
         self.download_btn.configure(state="disabled")
         self.log_message("Cancelling download... Please wait.")
@@ -1035,24 +1103,6 @@ class YouTubeDownloaderApp(ctk.CTk):
 
         return opts
 
-    def format_bytes(self, bytes_val):
-        if not bytes_val: return "Unknown"
-        mb = bytes_val / (1024 * 1024)
-        return f"{mb:.2f} MB"
-
-    def format_speed(self, speed):
-        if not speed: return "--"
-        if speed < 1024: return f"{speed:.1f} B/s"
-        elif speed < 1024**2: return f"{speed/1024:.1f} KB/s"
-        else: return f"{speed/(1024**2):.1f} MB/s"
-
-    def format_eta(self, eta):
-        if not eta: return "--"
-        m, s = divmod(int(eta), 60)
-        h, m = divmod(m, 60)
-        if h > 0: return f"{h:02d}:{m:02d}:{s:02d}"
-        return f"{m:02d}:{s:02d}"
-
     def make_progress_hook(self, key, is_multi_stream):
         """Build a progress hook with its own state, so parallel downloads don't share counters."""
         state = {'streams': 0, 'last_ui': 0.0}
@@ -1088,7 +1138,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 now = time.monotonic()
                 if now - state['last_ui'] >= 0.3:
                     state['last_ui'] = now
-                    self.update_video_status(key, "🔽", "white", extra=f"{percent*100:.0f}%")
+                    self.update_video_status(key, 'downloading', percent=percent)
                     self.refresh_progress()
 
             elif d['status'] == 'finished':
@@ -1099,7 +1149,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                     self.active_progress[key] = 1.0
                     self.active_speed[key] = 0
                 self.log_message(f"Finished downloading: {os.path.basename(filename)}")
-                self.update_video_status(key, "⚙️", "white", extra="Processing")
+                self.update_video_status(key, 'processing')
                 self.refresh_progress()
 
         return hook
@@ -1110,19 +1160,25 @@ class YouTubeDownloaderApp(ctk.CTk):
             speed = sum(self.active_speed.values())
             total = self.total_selected
             done = self.done_count
-            queued = len(self.job_queue)
+            failed = len(self.failed_videos)
+            skipped = len(self.skipped_videos)
+            downloading = self.is_downloading and not self.cancel_event.is_set()
 
-        current = sum(active.values()) / len(active) if active else 0
-        overall = (done + sum(active.values())) / total if total else 0
+        current = sum(active.values()) / len(active) if active else 0.0
+        finished = done + failed + skipped
+        overall = min(1.0, (finished + sum(active.values())) / total) if total else 0.0
+        stats_text = format_footer_stats(
+            done, total, failed=failed, skipped=skipped, speed=speed, downloading=downloading
+        )
 
         def _update():
             self.video_prog_bar.set(current)
             self.video_pct_label.configure(text=f"{current*100:.0f}%")
             self.playlist_prog_bar.set(overall)
             self.playlist_pct_label.configure(text=f"{overall*100:.1f}%")
-            self.stats_label.configure(text=f"Active: {len(active)} | Queued: {queued} | Done: {done}/{total} | Speed: {self.format_speed(speed)}")
-            if self.is_downloading and not self.cancel_event.is_set():
-                self.video_info_label.configure(text=f"Downloading {len(active)} video(s) at once — {done} of {total} finished")
+            self.stats_label.configure(text=stats_text)
+            if downloading:
+                self.video_info_label.configure(text=f"Downloading {len(active)} video(s) at once — {done} of {total} done")
         self.after(0, _update)
 
     def download_process(self, options, entries_to_dl):
@@ -1310,21 +1366,28 @@ class YouTubeDownloaderApp(ctk.CTk):
                 result = self.download_one(key, item, save_dir, options)
 
                 show_disk_full = False
+                cancelled_keys = []
                 with self.dl_cond:
                     self.active_progress.pop(key, None)
                     self.active_speed.pop(key, None)
-                    self.done_count += 1
-                    if result == 'failed':
+                    if result == 'ok':
+                        self.done_count += 1
+                        self.completed_keys.add(key)
+                    elif result == 'failed':
                         self.failed_videos.append((key, item))
                     elif result == 'unavailable':
                         self.skipped_videos.append((key, item))
+                        self.skipped_keys.add(key)
                     elif result == 'disk_full':
                         if not self.disk_full_aborted:
                             self.disk_full_aborted = True
                             show_disk_full = True
                         self.cancel_event.set()
+                        cancelled_keys = [queued_key for queued_key, *_ in self.job_queue]
                         self.job_queue.clear()
                         self.dl_cond.notify_all()
+                for queued_key in cancelled_keys:
+                    self.update_video_status(queued_key, 'cancelled')
                 if show_disk_full:
                     def _notify_disk_full():
                         self.cancel_btn.configure(state="disabled")
@@ -1386,13 +1449,13 @@ class YouTubeDownloaderApp(ctk.CTk):
         entry = item['entry']
         video_url = get_entry_url(entry)
         if not video_url:
-            self.update_video_status(key, "❌", "#d35b58")
+            self.update_video_status(key, 'failed')
             return 'failed'
 
         video_index = item['index']
         title = entry.get('title') or f'Video {video_index}'
         self.log_message(f"Starting: {title}")
-        self.update_video_status(key, "🔽", "white", extra="0%")
+        self.update_video_status(key, 'downloading', percent=0.0)
 
         try:
             # Each queued playlist downloads into its own subfolder
@@ -1401,12 +1464,14 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             outcome, detail = self._download_media(key, item, video_dir, options)
             if outcome == 'unavailable':
+                with self.dl_cond:
+                    self.skipped_keys.add(key)
                 self.log_message(f"Skipped (unavailable): {title} — {detail}")
-                self.update_video_status(key, "⏭️", "gray", extra="Skipped")
+                self.update_video_status(key, 'skipped')
                 return 'unavailable'
             if outcome != 'ok':
                 self.log_message(f"Error downloading {title}: {detail}")
-                self.update_video_status(key, "❌", "#d35b58")
+                self.update_video_status(key, 'failed')
                 return outcome
             output_path = detail
             # Audio Only skips cleanup so a paused video download of the same title stays resumable
@@ -1433,7 +1498,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                     if self.cancel_event.is_set():
                         raise CancelDownloadException("Download cancelled by user.")
                     self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
-                    self.update_video_status(key, "⚙️", "white", extra="Translating")
+                    self.update_video_status(key, 'translating')
 
                     if translate_srt_file(en_subs[0], target_ar_srt, target='ar'):
                         self.log_message(f"✅ Arabic subtitles created: {os.path.basename(target_ar_srt)}")
@@ -1459,7 +1524,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                     if tracks:
                         if self.cancel_event.is_set():
                             raise CancelDownloadException("Download cancelled by user.")
-                        self.update_video_status(key, "⚙️", "white", extra="Embedding")
+                        self.update_video_status(key, 'embedding')
                         if embed_subtitles_to_video(video_file, tracks):
                             self.log_message(f"✅ Subtitles embedded into: {os.path.basename(video_file)}")
                             # Tracks now live inside the video, so drop only this video's sidecar subtitle files
@@ -1471,16 +1536,18 @@ class YouTubeDownloaderApp(ctk.CTk):
                         else:
                             self.log_message(f"⚠️ Failed to embed subtitles for {title}; keeping separate subtitle files.")
 
-            self.update_video_status(key, "✅", "#2fa572")
+            with self.dl_cond:
+                self.completed_keys.add(key)
+            self.update_video_status(key, 'done')
             return 'ok'
         except CancelDownloadException:
-            self.update_video_status(key, "❌", "#d35b58")
+            self.update_video_status(key, 'cancelled')
             self.log_message(f"Cancelled: {title}")
             return 'cancelled'
         except Exception as e:
             err_msg = str(e)
             self.log_message(f"Error downloading {title}: {err_msg}")
-            self.update_video_status(key, "❌", "#d35b58")
+            self.update_video_status(key, 'failed')
             if (isinstance(e, OSError) and e.errno == errno.ENOSPC) or is_disk_full_error(err_msg):
                 return 'disk_full'
             return 'failed'

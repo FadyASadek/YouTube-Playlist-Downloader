@@ -368,16 +368,19 @@ def test_real_update_video_status_renders_skipped_row(monkeypatch, tmp_path):
     app = make_headless_app(save_dir=tmp_path)
     # Use the real YouTubeDownloaderApp.update_video_status method rather than the harness recorder
     app.update_video_status = gui.YouTubeDownloaderApp.update_video_status.__get__(app, gui.YouTubeDownloaderApp)
-    row_label = FakeWidget(text="⏳ 01 - Private Clip")
+    row_label = FakeWidget(text="01 - Private Clip   Waiting")
+    row_var = FakeVar(True)
     app.video_list_labels = {0: row_label}
     app.video_list_titles = {0: "01 - Private Clip"}
+    app.video_list_vars = {0: row_var}
     item = make_video_item(0, 1, "http://127.0.0.1/private", title="Private Clip")
 
     outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "unavailable"
-    assert row_label.config["text"] == "⏭️ Skipped  01 - Private Clip"
-    assert row_label.config["text_color"] == "gray"
+    assert row_label.config["text"] == "01 - Private Clip   Skipped"
+    assert row_label.config["text_color"] == gui.VIDEO_STATUS_STYLES["skipped"][1]
+    assert row_var.get() is False
 
 
 @pytest.mark.parametrize(
@@ -413,10 +416,10 @@ def test_download_one_maps_collected_ydl_errors_to_disk_full_and_unavailable(
 
     assert outcome == expected_outcome
     if expected_outcome == "unavailable":
-        assert any(extra == "Skipped" and icon == "⏭️" for _, icon, _, extra in app.status_updates)
+        assert any(status == "skipped" for _, status, _ in app.status_updates)
         assert any("Skipped (unavailable)" in line for line in app.logs)
     else:
-        assert any(icon == "❌" for _, icon, _, _ in app.status_updates)
+        assert any(status == "failed" for _, status, _ in app.status_updates)
         assert any("Error downloading Test Title:" in line for line in app.logs)
 
 
@@ -474,7 +477,9 @@ def test_download_process_session_outcomes_never_delete_foreign_partials(
 
     app.download_process(app.snapshot_download_options(), items)
 
-    assert app.done_count == len(outcomes)
+    expected_ok_count = sum(1 for o in outcomes if o == "ok")
+    assert app.done_count == expected_ok_count
+    assert app.playlist_prog_bar.config["value"] == pytest.approx(1.0)
     expected_failed_keys = [k for k, o in outcome_by_key.items() if o == "failed"]
     expected_skipped_keys = [k for k, o in outcome_by_key.items() if o == "unavailable"]
     assert [k for k, _ in app.failed_videos] == expected_failed_keys
@@ -532,7 +537,8 @@ def test_download_worker_disk_full_cancels_remaining_queue_and_alerts_user(tmp_p
     assert app.cancel_event.is_set()
     assert len(app.job_queue) == 0
     assert app.failed_videos == []
-    assert app.done_count == 1
+    assert app.done_count == 0
+    assert (1, "cancelled", None) in app.status_updates
     assert any(kind == "showerror" and title == "Disk Error" for kind, title, _ in isolated_env.calls)
 
 
@@ -605,7 +611,7 @@ def test_unusable_save_folder_fails_cleanly_through_start_download(
     assert app.download_thread is not None
     app.download_thread.join(timeout=5.0)
 
-    assert app.done_count == 1
+    assert app.done_count == 0
     assert [k for k, _ in app.failed_videos] == [0]
     assert app.active_progress == {}
     assert any("Error downloading Blocked Dir:" in line for line in app.logs)
@@ -630,7 +636,7 @@ def test_makedirs_enospc_returns_disk_full_and_cleans_active_progress(monkeypatc
 
     assert app.active_progress == {}
     assert app.failed_videos == []
-    assert app.done_count == 1
+    assert app.done_count == 0
     assert app.cancel_event.is_set()
     assert app.disk_full_aborted is True
 

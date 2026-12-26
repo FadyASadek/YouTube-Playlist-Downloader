@@ -382,10 +382,13 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.download_thread = None
     app.fetched_entries = []
     app.total_videos = 0
-    app.playlist_estimated_size = "Unknown"
     app.video_list_labels = {}
     app.video_list_titles = {}
     app.video_list_vars = {}
+    app.video_list_checks = {}
+    app.row_status = {}
+    app.completed_keys = set()
+    app.skipped_keys = set()
 
     app.dl_cond = threading.Condition()
     app.is_downloading = False
@@ -438,8 +441,8 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
 
     app.log_message = log_message
 
-    def update_video_status(key, status_icon, color=None, extra=""):
-        app.status_updates.append((key, status_icon, color, extra))
+    def update_video_status(key, status, percent=None):
+        app.status_updates.append((key, status, percent))
 
     app.update_video_status = update_video_status
 

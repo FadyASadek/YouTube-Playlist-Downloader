@@ -196,7 +196,7 @@ def test_cancel_during_retry_wait_returns_cancelled_promptly_and_stays_out_of_fa
     assert elapsed < 2.0
     assert media_server.request_count("/media-cancel.mp4") == 1
     assert app.failed_videos == []
-    assert app.done_count == 1
+    assert app.done_count == 0
     assert any("Cancelled:" in line for line in app.logs)
 
 
@@ -219,6 +219,7 @@ def test_cancel_download_disables_buttons_and_blocks_enqueue_until_wound_down(tm
 
     assert app.cancel_event.is_set()
     assert len(app.job_queue) == 0
+    assert (0, "cancelled", None) in app.status_updates
     assert app.cancel_btn.config["state"] == "disabled"
     assert app.download_btn.config["state"] == "disabled"
 
