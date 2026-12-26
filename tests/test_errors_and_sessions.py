@@ -368,9 +368,9 @@ def test_real_update_video_status_renders_skipped_row(monkeypatch, tmp_path):
     app = make_headless_app(save_dir=tmp_path)
     # Use the real YouTubeDownloaderApp.update_video_status method rather than the harness recorder
     app.update_video_status = gui.YouTubeDownloaderApp.update_video_status.__get__(app, gui.YouTubeDownloaderApp)
-    row_label = FakeWidget(text="01 - Private Clip   Waiting")
+    status_label = FakeWidget(text="Waiting")
     row_var = FakeVar(True)
-    app.video_list_labels = {0: row_label}
+    app.video_list_status_labels = {0: status_label}
     app.video_list_titles = {0: "01 - Private Clip"}
     app.video_list_vars = {0: row_var}
     item = make_video_item(0, 1, "http://127.0.0.1/private", title="Private Clip")
@@ -378,8 +378,8 @@ def test_real_update_video_status_renders_skipped_row(monkeypatch, tmp_path):
     outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "unavailable"
-    assert row_label.config["text"] == "01 - Private Clip   Skipped"
-    assert row_label.config["text_color"] == gui.VIDEO_STATUS_STYLES["skipped"][1]
+    assert status_label.config["text"] == "Skipped"
+    assert status_label.config["text_color"] == gui.VIDEO_STATUS_STYLES["skipped"][1]
     assert row_var.get() is False
 
 
@@ -424,18 +424,18 @@ def test_download_one_maps_collected_ydl_errors_to_disk_full_and_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("outcomes", "expect_retry", "expected_dialog_kind", "forbid_all_ok_text"),
+    ("outcomes", "expect_retry", "forbid_all_ok_text"),
     [
-        # All ok: says all downloads completed successfully, no retry prompt
-        (["ok", "ok"], False, "showinfo", False),
-        # Some ok + some skipped: no retry prompt, reports skipped
-        (["ok", "unavailable"], False, "showinfo", True),
-        # ALL skipped: must NOT say "All downloads completed successfully!"
-        (["unavailable", "unavailable"], False, "showinfo", True),
+        # All ok: footer says all downloads finished, no dialog
+        (["ok", "ok"], False, False),
+        # Some ok + some skipped: footer reports skipped, no dialog
+        (["ok", "unavailable"], False, True),
+        # ALL skipped: must NOT say "All downloads completed successfully!" or "All downloads finished"
+        (["unavailable", "unavailable"], False, True),
         # Failed + skipped: retry prompt asks to retry ONLY the failed videos
-        (["ok", "failed", "unavailable"], True, "askyesno", True),
+        (["ok", "failed", "unavailable"], True, True),
         # Failed only: retry prompt asks to retry failed
-        (["failed"], True, "askyesno", True),
+        (["failed"], True, True),
     ],
 )
 def test_download_process_session_outcomes_never_delete_foreign_partials(
@@ -444,7 +444,6 @@ def test_download_process_session_outcomes_never_delete_foreign_partials(
     isolated_env,
     outcomes,
     expect_retry,
-    expected_dialog_kind,
     forbid_all_ok_text,
 ):
     foreign_part = tmp_path / "browser-download.iso.part"
@@ -487,28 +486,29 @@ def test_download_process_session_outcomes_never_delete_foreign_partials(
 
     # Session completion never sweeps foreign .part files regardless of outcome mix
     assert foreign_part.read_bytes() == foreign_bytes
+    assert app.list_finished is True
 
-    # Verify dialogs and status label text
-    matching_dialogs = [(title, msg) for kind, title, msg in isolated_env.calls if kind == expected_dialog_kind]
-    assert len(matching_dialogs) == 1
-    dialog_title, dialog_msg = matching_dialogs[0]
+    # Success/skipped sessions use the footer status instead of modal showinfo dialogs
+    assert not any(kind == "showinfo" for kind, _, _ in isolated_env.calls)
+    status_text = app.status_label.config["text"]
     if forbid_all_ok_text:
         assert not any("All downloads completed successfully!" in line for line in app.logs)
-        assert app.video_info_label.config["text"] != "Completed!"
+        assert status_text != "All downloads finished"
     else:
         assert any("All downloads completed successfully!" in line for line in app.logs)
-        assert app.video_info_label.config["text"] == "Completed!"
+        assert status_text == "All downloads finished"
 
     if expected_skipped_keys and not expected_failed_keys:
-        assert "skipped" in app.video_info_label.config["text"].lower()
-        assert "skipped" in dialog_msg.lower()
+        assert "skipped" in status_text.lower()
         if len(expected_skipped_keys) == len(outcomes):
-            assert dialog_title == "No Videos Downloaded"
+            assert "no videos downloaded" in status_text.lower()
 
     if expect_retry:
+        matching_dialogs = [(title, msg) for kind, title, msg in isolated_env.calls if kind == "askyesno"]
+        assert len(matching_dialogs) == 1
         assert len(retried_entries) == 1
         assert [k for k, _ in retried_entries[0]] == expected_failed_keys
-        assert f"{len(expected_failed_keys)} video(s) failed" in dialog_msg
+        assert f"{len(expected_failed_keys)} video(s) failed" in matching_dialogs[0][1]
     else:
         assert not any(kind == "askyesno" for kind, _, _ in isolated_env.calls)
 
@@ -551,8 +551,7 @@ def test_concurrent_disk_full_shows_single_dialog_disables_buttons_and_sets_disk
         for i in range(4)
     ]
     app.fetched_entries = [it for _, it in items]
-    app.cancel_btn.configure(state="normal")
-    app.download_btn.configure(state="normal")
+    app.video_list_vars = {i: FakeVar(True) for i in range(4)}
     monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
     app.check_quality_available = lambda q, entries: True
 
@@ -572,7 +571,7 @@ def test_concurrent_disk_full_shows_single_dialog_disables_buttons_and_sets_disk
     orig_showerror = gui.messagebox.showerror
 
     def capture_dialog_buttons(title=None, message=None, *args, **kwargs):
-        dialog_button_states.append((app.cancel_btn.config["state"], app.download_btn.config["state"]))
+        dialog_button_states.append((app.main_action_btn.config["state"], app.add_action_btn.visible))
         return orig_showerror(title, message, *args, **kwargs)
 
     monkeypatch.setattr(gui.messagebox, "showerror", capture_dialog_buttons)
@@ -585,13 +584,13 @@ def test_concurrent_disk_full_shows_single_dialog_disables_buttons_and_sets_disk
 
     disk_dialogs = [c for c in isolated_env.calls if c[0] == "showerror" and c[1] == "Disk Error"]
     assert len(disk_dialogs) == 1
-    assert dialog_button_states == [("disabled", "disabled")]
+    assert dialog_button_states == [("disabled", False)]
     assert len(started) == 3
     assert len(app.job_queue) == 0
     assert app.cancel_event.is_set()
-    assert "disk" in app.video_info_label.config["text"].lower()
-    assert app.video_info_label.config["text"] != "Cancelled"
-    assert app.download_btn.config["state"] == "normal"
+    assert "disk" in app.status_label.config["text"].lower()
+    assert app.status_label.config["text"] != "Cancelled"
+    assert app.main_action_btn.config["state"] == "normal"
 
 
 def test_unusable_save_folder_fails_cleanly_through_start_download(

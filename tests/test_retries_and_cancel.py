@@ -212,16 +212,18 @@ def test_cancel_download_disables_buttons_and_blocks_enqueue_until_wound_down(tm
         app.queued_keys = {0}
         app.total_selected = 1
         app.job_queue.append((0, item1, str(tmp_path), app.snapshot_download_options()))
-    app.download_btn.configure(state="normal")
-    app.cancel_btn.configure(state="normal")
+    app.update_action_buttons()
+    assert app.main_action_btn.config["text"] == "Cancel"
+    assert app.add_action_btn.visible is True
 
     app.cancel_download()
 
     assert app.cancel_event.is_set()
     assert len(app.job_queue) == 0
     assert (0, "cancelled", None) in app.status_updates
-    assert app.cancel_btn.config["state"] == "disabled"
-    assert app.download_btn.config["state"] == "disabled"
+    assert app.main_action_btn.config["text"] == "Cancelling..."
+    assert app.main_action_btn.config["state"] == "disabled"
+    assert app.add_action_btn.visible is False
 
     # Attempt to enqueue a new video while cancelled session is winding down must be refused
     app.start_download(specific_entries=[(1, item2)])
@@ -229,18 +231,19 @@ def test_cancel_download_disables_buttons_and_blocks_enqueue_until_wound_down(tm
     assert 1 not in app.queued_keys
     assert app.total_selected == 1
 
-    # reset_ui while still winding down must keep download_btn disabled
+    # reset_ui while still winding down must keep main_action_btn disabled as Cancelling...
     app.reset_ui()
-    assert app.download_btn.config["state"] == "disabled"
-    assert app.cancel_btn.config["state"] == "disabled"
+    assert app.main_action_btn.config["text"] == "Cancelling..."
+    assert app.main_action_btn.config["state"] == "disabled"
+    assert app.add_action_btn.visible is False
 
-    # Once session finishes winding down, reset_ui re-enables download_btn and shows Cancelled
+    # Once session finishes winding down, reset_ui re-enables Download and shows Cancelled
     with app.dl_cond:
         app.is_downloading = False
     app.reset_ui()
-    assert app.download_btn.config["state"] == "normal"
-    assert app.download_btn.config["text"] == "2. Download Selected"
-    assert app.video_info_label.config["text"] == "Cancelled"
+    assert app.main_action_btn.config["state"] == "normal"
+    assert app.main_action_btn.config["text"] == "Download 2 videos"
+    assert app.status_label.config["text"] == "Cancelled"
 
 
 def test_cancel_checked_before_translating_and_before_embedding(
@@ -344,7 +347,7 @@ def test_download_process_finally_does_not_clobber_retry_session_started_from_pr
     assert len(app.job_queue) == 0
 
 
-def test_start_fetch_clears_cancel_event_only_when_no_session_is_running(
+def test_load_links_clears_cancel_event_only_when_no_session_is_running(
     monkeypatch, tmp_path, media_server, sample_media
 ):
     media_server.add_html_video("/fetch-after-cancel", "Fetched Video", "/fetch-media.mp4")
@@ -352,7 +355,7 @@ def test_start_fetch_clears_cancel_event_only_when_no_session_is_running(
 
     app = make_headless_app(save_dir=tmp_path)
     app.populate_video_list = lambda items, append=False: None
-    app.url_entry.insert("1.0", media_server.url("/fetch-after-cancel"))
+    url = media_server.url("/fetch-after-cancel")
 
     spawned = []
     real_thread = threading.Thread
@@ -364,23 +367,25 @@ def test_start_fetch_clears_cancel_event_only_when_no_session_is_running(
 
     monkeypatch.setattr(gui.threading, "Thread", tracking_thread)
 
-    # Case 1: previous cancelled session has ended -> start_fetch clears cancel_event and label shows Ready
+    # Case 1: previous cancelled session has ended -> load_links clears cancel_event and status shows Ready
     app.cancel_event.set()
     app.is_downloading = False
-    app.start_fetch()
+    app.load_links([url])
     assert not app.cancel_event.is_set()
     spawned[-1].join(timeout=10.0)
-    assert app.video_info_label.config["text"].startswith("Ready to download.")
-    assert app.video_info_label.config["text"] != "Cancelled"
+    assert app.status_label.config["text"] == "Ready (1 video)"
+    assert app.status_label.config["text"] != "Cancelled"
 
-    # Case 2: cancelled session is still winding down -> start_fetch must NOT clear cancel_event
+    # Case 2: cancelled session is still winding down -> load_links must NOT clear cancel_event
     app.cancel_event.set()
     app.is_downloading = True
-    app.start_fetch()
+    prev_spawned = len(spawned)
+    app.load_links([media_server.url("/second")])
     assert app.cancel_event.is_set()
-    spawned[-1].join(timeout=10.0)
-    assert app.cancel_event.is_set()
-    assert app.download_btn.config["state"] == "disabled"
+    assert len(spawned) == prev_spawned
+    app.update_action_buttons()
+    assert app.main_action_btn.config["state"] == "disabled"
+    assert app.main_action_btn.config["text"] == "Cancelling..."
 
 
 @pytest.mark.parametrize("cancel_mode", ["via_retry_sleep", "during_extract_low_res"])
