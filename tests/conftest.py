@@ -446,8 +446,8 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     if disable_proxy:
         orig_get_ydl_opts = app.get_ydl_opts
 
-        def get_ydl_opts_no_proxy(q, sdir, idx):
-            opts = orig_get_ydl_opts(q, sdir, idx)
+        def get_ydl_opts_no_proxy(options, sdir, idx):
+            opts = orig_get_ydl_opts(options, sdir, idx)
             opts["proxy"] = ""
             return opts
 

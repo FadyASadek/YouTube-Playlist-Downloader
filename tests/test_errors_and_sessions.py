@@ -118,7 +118,7 @@ def test_classify_download_errors_precedence_and_first_message(errors, expected_
 
 def test_get_ydl_opts_disables_color(tmp_path):
     app = make_headless_app(disable_proxy=False)
-    opts = app.get_ydl_opts("720p (FFmpeg)", str(tmp_path), 1)
+    opts = app.get_ydl_opts(gui.DownloadOptions(quality="720p (FFmpeg)"), str(tmp_path), 1)
     assert opts["color"] == "no_color"
 
 
@@ -147,7 +147,7 @@ def test_http_403_retries_with_fresh_ydl_and_succeeds_on_later_attempt(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/page-403-ok"), title="Fresh URL")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "ok"
     assert page_calls["n"] == 3
@@ -168,7 +168,7 @@ def test_persistent_http_403_stops_after_three_attempts_and_reports_real_error(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/page-403-always"), title="Forbidden Always")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "failed"
     assert media_server.request_count("/media-403-always.mp4") == 1 + gui.FORBIDDEN_EXTRA_RETRIES == 3
@@ -185,7 +185,7 @@ def test_persistent_connection_drops_log_real_ytdlp_error_reason(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/page-drop-err"), title="Drop Reason")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "failed"
     assert media_server.request_count("/media-drop-err.mp4") == 1 + gui.DOWNLOAD_RETRIES
@@ -202,7 +202,7 @@ def test_http_404_is_not_retried_by_403_loop(tmp_path, media_server, fast_retrie
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/page-404"), title="Not Found")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "failed"
     assert media_server.request_count("/media-404.mp4") == 1
@@ -224,7 +224,7 @@ def test_http_403_on_sidecar_does_not_retry_when_video_succeeds(
     )
     item = make_video_item(0, 1, media_server.url("/page-sub-403"), title="Good Video Bad Sub")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "ok"
     assert media_server.request_count("/media-good.mp4") == 1
@@ -274,7 +274,7 @@ def test_fetch_single_video_then_403_retry_reextracts_webpage_url(
     assert fetched_item["entry"]["url"].endswith("/ephemeral-1.mp4")
     assert fetched_item["entry"]["webpage_url"] == media_server.url("/single-video-page")
 
-    outcome = app.download_one(0, fetched_item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, fetched_item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "ok"
     assert media_server.request_count("/single-video-page") == 3
@@ -311,7 +311,7 @@ def test_http_403_collected_with_valid_output_succeeds_in_one_attempt(monkeypatc
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, "http://127.0.0.1/vid", title="Video")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "ok"
     assert attempts["n"] == 1
@@ -337,7 +337,7 @@ def test_http_403_then_404_fails_after_two_attempts_reporting_only_404(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/page-403-404"), title="ShiftErr")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "failed"
     assert media_server.request_count("/page-403-404") == 2
@@ -373,7 +373,7 @@ def test_real_update_video_status_renders_skipped_row(monkeypatch, tmp_path):
     app.video_list_titles = {0: "01 - Private Clip"}
     item = make_video_item(0, 1, "http://127.0.0.1/private", title="Private Clip")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "unavailable"
     assert row_label.config["text"] == "⏭️ Skipped  01 - Private Clip"
@@ -409,7 +409,7 @@ def test_download_one_maps_collected_ydl_errors_to_disk_full_and_unavailable(
     app = make_headless_app(save_dir=tmp_path)
     item = make_video_item(0, 1, "http://127.0.0.1/vid", title="Test Title")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == expected_outcome
     if expected_outcome == "unavailable":
@@ -470,9 +470,9 @@ def test_download_process_session_outcomes_never_delete_foreign_partials(
 
     with app.dl_cond:
         app.is_downloading = True
-        app.enqueue_jobs_locked(items, str(tmp_path), "720p (FFmpeg)")
+        app.enqueue_jobs_locked(items, str(tmp_path), app.snapshot_download_options())
 
-    app.download_process("720p (FFmpeg)", items)
+    app.download_process(app.snapshot_download_options(), items)
 
     assert app.done_count == len(outcomes)
     expected_failed_keys = [k for k, o in outcome_by_key.items() if o == "failed"]
@@ -522,8 +522,8 @@ def test_download_worker_disk_full_cancels_remaining_queue_and_alerts_user(tmp_p
     app.download_one = stub_download_one
 
     with app.dl_cond:
-        app.job_queue.append((0, item1, str(tmp_path), "720p (FFmpeg)"))
-        app.job_queue.append((1, item2, str(tmp_path), "720p (FFmpeg)"))
+        app.job_queue.append((0, item1, str(tmp_path), app.snapshot_download_options()))
+        app.job_queue.append((1, item2, str(tmp_path), app.snapshot_download_options()))
         app.worker_count = 1
 
     app.download_worker()
@@ -573,9 +573,9 @@ def test_concurrent_disk_full_shows_single_dialog_disables_buttons_and_sets_disk
 
     with app.dl_cond:
         app.is_downloading = True
-        app.enqueue_jobs_locked(items, str(tmp_path), "720p (FFmpeg)")
+        app.enqueue_jobs_locked(items, str(tmp_path), app.snapshot_download_options())
 
-    app.download_process("720p (FFmpeg)", items)
+    app.download_process(app.snapshot_download_options(), items)
 
     disk_dialogs = [c for c in isolated_env.calls if c[0] == "showerror" and c[1] == "Disk Error"]
     assert len(disk_dialogs) == 1
@@ -623,7 +623,7 @@ def test_makedirs_enospc_returns_disk_full_and_cleans_active_progress(monkeypatc
 
     with app.dl_cond:
         app.is_downloading = True
-        app.job_queue.append((0, item, str(tmp_path), "720p (FFmpeg)"))
+        app.job_queue.append((0, item, str(tmp_path), app.snapshot_download_options()))
         app.worker_count = 1
 
     app.download_worker()
@@ -667,3 +667,86 @@ def test_consecutive_start_download_sessions_reset_failed_and_skipped_lists(
     assert app.skipped_videos == []
     assert app.done_count == 1
     assert any("All downloads completed successfully!" in line for line in app.logs)
+
+
+def test_download_options_are_frozen_and_isolated_per_queued_batch(monkeypatch, tmp_path):
+    from dataclasses import FrozenInstanceError
+
+    opts = gui.DownloadOptions(quality="1080p (FFmpeg)", subtitles=True, sub_lang="English Only", thumbnails=True)
+    with pytest.raises(FrozenInstanceError):
+        opts.quality = "480p (FFmpeg)"
+
+    app = make_headless_app(
+        save_dir=tmp_path,
+        quality="1080p (FFmpeg)",
+        subtitles=True,
+        auto_subtitles=False,
+        embed_subtitles=True,
+        sub_lang="English Only",
+        thumbnail=True,
+        parallel="1",
+    )
+    monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
+    app.check_quality_available = lambda o, entries: True
+
+    item0 = make_video_item(0, 1, "http://127.0.0.1/v0", title="First")
+    item1 = make_video_item(1, 2, "http://127.0.0.1/v1", title="Second")
+    item2 = make_video_item(2, 3, "http://127.0.0.1/v2", title="Third")
+    app.fetched_entries = [item0, item1, item2]
+    app.video_list_vars = {0: FakeVar(True), 1: FakeVar(True), 2: FakeVar(False)}
+
+    first_started = threading.Event()
+    release_first = threading.Event()
+    received_options = {}
+
+    def recording_download_one(key, item, save_dir, options):
+        received_options[key] = options
+        if key == 0:
+            first_started.set()
+            release_first.wait(timeout=5.0)
+        return "ok"
+
+    app.download_one = recording_download_one
+
+    app.start_download()
+    assert first_started.wait(timeout=5.0)
+
+    # Mutate every Tk option while item 1 is still queued, then add item 2 as a second batch
+    app.quality_var.set("Audio Only (MP3)")
+    app.subtitles_var.set(False)
+    app.auto_subtitles_var.set(True)
+    app.embed_subtitles_var.set(False)
+    app.sub_lang_var.set("Arabic Only")
+    app.thumbnail_var.set(False)
+    app.video_list_vars[2].set(True)
+    app.start_download()
+
+    release_first.set()
+    app.download_thread.join(timeout=5.0)
+
+    batch1 = gui.DownloadOptions(
+        quality="1080p (FFmpeg)",
+        subtitles=True,
+        auto_subtitles=False,
+        embed_subtitles=True,
+        sub_lang="English Only",
+        thumbnails=True,
+    )
+    batch2 = gui.DownloadOptions(
+        quality="Audio Only (MP3)",
+        subtitles=False,
+        auto_subtitles=True,
+        embed_subtitles=False,
+        sub_lang="Arabic Only",
+        thumbnails=False,
+    )
+    assert received_options[0] == batch1
+    assert received_options[1] == batch1
+    assert received_options[2] == batch2
+
+    ydl_opts = app.get_ydl_opts(batch1, str(tmp_path), 1)
+    assert ydl_opts["writesubtitles"] is True
+    assert "writeautomaticsub" not in ydl_opts
+    assert ydl_opts["subtitleslangs"] == ["en", "en.*"]
+    assert ydl_opts["writethumbnail"] is True
+    assert "height<=1080" in ydl_opts["format"]

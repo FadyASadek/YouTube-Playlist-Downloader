@@ -27,8 +27,8 @@ def e2e_app(tmp_path_factory):
     app.withdraw()
     orig_get_ydl_opts = app.get_ydl_opts
 
-    def get_ydl_opts_no_proxy(quality, sdir, idx):
-        opts = orig_get_ydl_opts(quality, sdir, idx)
+    def get_ydl_opts_no_proxy(options, sdir, idx):
+        opts = orig_get_ydl_opts(options, sdir, idx)
         opts["proxy"] = ""
         return opts
 

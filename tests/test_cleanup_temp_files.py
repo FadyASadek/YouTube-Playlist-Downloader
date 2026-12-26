@@ -93,7 +93,7 @@ def test_download_one_cleans_own_stale_partial_and_preserves_foreign_partials(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/CleanTarget.mp4"), title="CleanTarget")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "ok"
     assert (tmp_path / "01 - CleanTarget.mp4").read_bytes() == payload
@@ -116,7 +116,7 @@ def test_audio_only_download_preserves_same_title_video_partial(
     app = make_headless_app(save_dir=tmp_path, quality="Audio Only (MP3)")
     item = make_video_item(0, 1, media_server.url("/DualFormat.mp4"), title="DualFormat")
 
-    outcome = app.download_one(0, item, str(tmp_path), "Audio Only (MP3)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "ok"
     assert (tmp_path / "01 - DualFormat.mp3").is_file()
@@ -134,7 +134,7 @@ def test_failed_download_keeps_own_partial_for_resuming(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/page-resume"), title="ResumeMe")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "failed"
     part_files = [tmp_path / f for f in os.listdir(tmp_path) if f.endswith(".part")]
@@ -163,7 +163,7 @@ def test_download_one_succeeds_when_temp_file_is_locked(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/LockedTemp.mp4"), title="LockedTemp")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "ok"
     assert (tmp_path / "01 - LockedTemp.mp4").read_bytes() == payload

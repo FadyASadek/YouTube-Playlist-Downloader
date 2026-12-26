@@ -10,6 +10,7 @@ import urllib.parse
 import subprocess
 import time
 from collections import deque
+from dataclasses import dataclass
 import tkinter as tk
 from tkinter import messagebox, filedialog
 import customtkinter as ctk
@@ -347,6 +348,15 @@ def embed_subtitles_to_video(video_file, subtitle_tracks):
 # Subclasses DownloadCancelled so yt-dlp's ignoreerrors does not swallow cancellation
 class CancelDownloadException(yt_dlp.utils.DownloadCancelled):
     pass
+
+@dataclass(frozen=True)
+class DownloadOptions:
+    quality: str = "720p (FFmpeg)"
+    subtitles: bool = False
+    auto_subtitles: bool = True
+    embed_subtitles: bool = True
+    sub_lang: str = "Arabic + English"
+    thumbnails: bool = False
 
 class YouTubeDownloaderApp(ctk.CTk):
     def __init__(self):
@@ -863,14 +873,14 @@ class YouTubeDownloaderApp(ctk.CTk):
         else:
             entries_to_download = specific_entries
 
-        quality = self.quality_var.get()
+        options = self.snapshot_download_options()
 
         # A download session is already running: just add to its queue
         with self.dl_cond:
             if self.is_downloading:
                 if self.cancel_event.is_set():
                     return
-                self.enqueue_jobs_locked(entries_to_download, save_dir, quality)
+                self.enqueue_jobs_locked(entries_to_download, save_dir, options)
                 added = True
             else:
                 self.cancel_event.clear()
@@ -887,7 +897,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.done_count = 0
                 self.worker_count = 0
                 self.max_parallel = int(self.parallel_var.get())
-                self.enqueue_jobs_locked(entries_to_download, save_dir, quality)
+                self.enqueue_jobs_locked(entries_to_download, save_dir, options)
                 added = False
 
         for key, _ in entries_to_download:
@@ -907,13 +917,23 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.playlist_pct_label.configure(text="0%")
         self.stats_label.configure(text="Size: -- | Speed: -- | ETA: --")
 
-        self.download_thread = threading.Thread(target=self.download_process, args=(quality, entries_to_download), daemon=True)
+        self.download_thread = threading.Thread(target=self.download_process, args=(options, entries_to_download), daemon=True)
         self.download_thread.start()
 
-    def enqueue_jobs_locked(self, entries, save_dir, quality):
+    def snapshot_download_options(self):
+        return DownloadOptions(
+            quality=self.quality_var.get(),
+            subtitles=bool(self.subtitles_var.get()),
+            auto_subtitles=bool(self.auto_subtitles_var.get()),
+            embed_subtitles=bool(self.embed_subtitles_var.get()),
+            sub_lang=self.sub_lang_var.get(),
+            thumbnails=bool(self.thumbnail_var.get()),
+        )
+
+    def enqueue_jobs_locked(self, entries, save_dir, options):
         """Add jobs to the shared queue. Caller must hold self.dl_cond."""
         for key, item in entries:
-            self.job_queue.append((key, item, save_dir, quality))
+            self.job_queue.append((key, item, save_dir, options))
             self.queued_keys.add(key)
             self.total_selected += 1
         if self.workers_enabled:
@@ -942,8 +962,9 @@ class YouTubeDownloaderApp(ctk.CTk):
         # Wait already elapsed above; returning 0 stops yt-dlp from sleeping a second time uninterruptibly
         return 0
 
-    def get_ydl_opts(self, quality, save_dir, video_index):
+    def get_ydl_opts(self, options, save_dir, video_index):
         index_str = str(video_index).zfill(2)
+        quality = options.quality
         opts = {
             'outtmpl': os.path.join(save_dir, f'{index_str} - %(title)s.%(ext)s'),
             'nocheckcertificate': True,
@@ -980,13 +1001,13 @@ class YouTubeDownloaderApp(ctk.CTk):
                 'preferredcodec': 'mp3',
                 'preferredquality': '192',
             }]
-            
-        if self.subtitles_var.get():
+
+        if options.subtitles:
             opts['writesubtitles'] = True
-            if self.auto_subtitles_var.get():
+            if options.auto_subtitles:
                 opts['writeautomaticsub'] = True
-            
-            lang_val = self.sub_lang_var.get()
+
+            lang_val = options.sub_lang
             if "Arabic Only" in lang_val:
                 # Request Arabic and English fallback so we can translate if Arabic isn't uploaded
                 opts['subtitleslangs'] = ['ar', 'ar.*', 'en', 'en.*']
@@ -996,16 +1017,16 @@ class YouTubeDownloaderApp(ctk.CTk):
                 opts['subtitleslangs'] = ['all']
             else: # Default: Arabic + English
                 opts['subtitleslangs'] = ['ar', 'ar.*', 'en', 'en.*']
-                
+
             opts['subtitlesformat'] = 'srt/best'
-            
+
             if 'postprocessors' not in opts:
                 opts['postprocessors'] = []
-                
+
             # Convert downloaded subtitles to SRT for universal compatibility
             opts['postprocessors'].append({'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'})
-            
-        if self.thumbnail_var.get():
+
+        if options.thumbnails:
             opts['writethumbnail'] = True
             if 'postprocessors' not in opts:
                 opts['postprocessors'] = []
@@ -1104,7 +1125,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.video_info_label.configure(text=f"Downloading {len(active)} video(s) at once — {done} of {total} finished")
         self.after(0, _update)
 
-    def download_process(self, quality, entries_to_dl):
+    def download_process(self, options, entries_to_dl):
         """Session controller: runs the pre-checks, then lets worker threads drain the queue."""
         session_closed = False
         try:
@@ -1115,7 +1136,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.after(0, lambda: messagebox.showerror("FFmpeg Missing", err))
                 return
 
-            if not self.check_quality_available(quality, entries_to_dl):
+            if not self.check_quality_available(options, entries_to_dl):
                 return
 
             with self.dl_cond:
@@ -1200,8 +1221,9 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.update_ui_safe(self.video_info_label, text="Completed!")
         self.after(0, lambda: messagebox.showinfo("Success", "Download process finished!"))
 
-    def check_quality_available(self, quality, entries_to_dl):
+    def check_quality_available(self, options, entries_to_dl):
         """Before downloading, check if the requested quality actually exists. Returns False to stop."""
+        quality = options.quality
         requested_height = None
         if "1080p" in quality:
             requested_height = 1080
@@ -1282,10 +1304,10 @@ class YouTubeDownloaderApp(ctk.CTk):
                 with self.dl_cond:
                     if self.cancel_event.is_set() or not self.job_queue:
                         break
-                    key, item, save_dir, quality = self.job_queue.popleft()
+                    key, item, save_dir, options = self.job_queue.popleft()
                     self.active_progress[key] = 0.0
 
-                result = self.download_one(key, item, save_dir, quality)
+                result = self.download_one(key, item, save_dir, options)
 
                 show_disk_full = False
                 with self.dl_cond:
@@ -1315,7 +1337,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.worker_count -= 1
                 self.dl_cond.notify_all()
 
-    def _download_media(self, key, item, video_dir, quality):
+    def _download_media(self, key, item, video_dir, options):
         """Run yt-dlp with fresh-URL retries on HTTP 403.
         Returns ('ok', output_path) or (failure_kind, error_message)."""
         entry = item['entry']
@@ -1330,7 +1352,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             # YoutubeDL mutates its options dict, so every attempt builds fresh options, hooks, and logger
             error_collector = YtdlpErrorCollector()
             output_paths = []
-            ydl_opts = self.get_ydl_opts(quality, video_dir, video_index)
+            ydl_opts = self.get_ydl_opts(options, video_dir, video_index)
             ydl_opts['progress_hooks'] = [self.make_progress_hook(key, '+' in ydl_opts.get('format', ''))]
             ydl_opts['post_hooks'] = [output_paths.append]
             ydl_opts['logger'] = error_collector
@@ -1343,7 +1365,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             output_path = output_paths[-1] if output_paths else None
             if output_path and os.path.isfile(output_path):
-                if "Audio Only" not in quality or output_path.lower().endswith('.mp3'):
+                if "Audio Only" not in options.quality or output_path.lower().endswith('.mp3'):
                     return 'ok', output_path
                 fallback = "Audio conversion to MP3 failed."
             else:
@@ -1359,7 +1381,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             return ('failed' if failure_kind == 'http_403' else failure_kind), err_msg
 
-    def download_one(self, key, item, save_dir, quality):
+    def download_one(self, key, item, save_dir, options):
         """Download and post-process one video. Returns 'ok', 'failed', 'unavailable', 'cancelled' or 'disk_full'."""
         entry = item['entry']
         video_url = get_entry_url(entry)
@@ -1377,7 +1399,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             video_dir = os.path.join(save_dir, item['subdir']) if item['subdir'] else save_dir
             os.makedirs(video_dir, exist_ok=True)
 
-            outcome, detail = self._download_media(key, item, video_dir, quality)
+            outcome, detail = self._download_media(key, item, video_dir, options)
             if outcome == 'unavailable':
                 self.log_message(f"Skipped (unavailable): {title} — {detail}")
                 self.update_video_status(key, "⏭️", "gray", extra="Skipped")
@@ -1388,11 +1410,11 @@ class YouTubeDownloaderApp(ctk.CTk):
                 return outcome
             output_path = detail
             # Audio Only skips cleanup so a paused video download of the same title stays resumable
-            if "Audio Only" not in quality:
+            if "Audio Only" not in options.quality:
                 self.cleanup_temp_files(output_path)
 
             # Process subtitles & auto-translate to Arabic if requested
-            if self.subtitles_var.get() and output_path.lower().endswith(('.mkv', '.mp4')):
+            if options.subtitles and output_path.lower().endswith(('.mkv', '.mp4')):
                 video_file = output_path
                 base_no_ext = os.path.splitext(video_file)[0]
 
@@ -1407,7 +1429,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
                 # Auto-translate to Arabic if requested and no native Arabic
                 target_ar_srt = f"{base_no_ext}.ar.srt"
-                if ("Arabic" in self.sub_lang_var.get()) and not ar_subs and en_subs:
+                if ("Arabic" in options.sub_lang) and not ar_subs and en_subs:
                     if self.cancel_event.is_set():
                         raise CancelDownloadException("Download cancelled by user.")
                     self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
@@ -1423,15 +1445,15 @@ class YouTubeDownloaderApp(ctk.CTk):
                             pass
                     else:
                         self.log_message(f"⚠️ Arabic translation failed for {title}.")
-                if "Arabic" in self.sub_lang_var.get() and not ar_subs:
+                if "Arabic" in options.sub_lang and not ar_subs:
                     self.log_message(f"⚠️ No Arabic subtitles available for {title} (no Arabic or English captions found).")
 
                 # Embed subtitles into the video container
-                if self.embed_subtitles_var.get() and "Audio Only" not in quality:
+                if options.embed_subtitles and "Audio Only" not in options.quality:
                     tracks = []
                     if ar_subs:
                         tracks.append((ar_subs[0], 'ara', 'Arabic (ترجمة عربية)'))
-                    if "Arabic Only" not in self.sub_lang_var.get() and en_subs:
+                    if "Arabic Only" not in options.sub_lang and en_subs:
                         tracks.append((en_subs[0], 'eng', 'English (Original)'))
 
                     if tracks:

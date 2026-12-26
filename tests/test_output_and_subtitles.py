@@ -115,7 +115,7 @@ def test_find_video_subtitle_files_includes_bare_srt_and_protects_siblings(tmp_p
 
 def test_audio_only_outtmpl_uses_ext_placeholder(tmp_path):
     app = make_headless_app(disable_proxy=False)
-    opts = app.get_ydl_opts("Audio Only (MP3)", str(tmp_path), 1)
+    opts = app.get_ydl_opts(gui.DownloadOptions(quality="Audio Only (MP3)"), str(tmp_path), 1)
     assert opts["outtmpl"].endswith("01 - %(title)s.%(ext)s")
     assert not opts["outtmpl"].endswith(".mp3")
     assert opts["final_ext"] == "mp3"
@@ -131,7 +131,7 @@ def test_stale_same_index_video_does_not_mask_failed_download_and_stays_untouche
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/missing-video"), title="Missing Video")
 
-    outcome = app.download_one(0, item, str(tmp_path), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
 
     assert outcome == "failed"
     assert stale.read_bytes() == stale_bytes
@@ -147,8 +147,8 @@ def test_already_downloaded_video_triggers_post_hook_and_succeeds(
     app = make_headless_app(save_dir=tmp_path, quality="720p (FFmpeg)")
     item = make_video_item(0, 1, media_server.url("/page-reuse"), title="Reusable")
 
-    assert app.download_one(0, item, str(tmp_path), "720p (FFmpeg)") == "ok"
-    assert app.download_one(0, item, str(tmp_path), "720p (FFmpeg)") == "ok"
+    assert app.download_one(0, item, str(tmp_path), app.snapshot_download_options()) == "ok"
+    assert app.download_one(0, item, str(tmp_path), app.snapshot_download_options()) == "ok"
     assert media_server.request_count("/media-reuse.mp4") == 1
 
 
@@ -179,7 +179,7 @@ def test_two_same_index_videos_in_one_folder_keep_only_their_own_subtitles(
         sub_lang="English Only",
     )
     item_a = make_video_item(0, 1, media_server.url("/vid-a"), title="Alpha [01]")
-    assert app_no_embed.download_one(0, item_a, str(dl_dir), "720p (FFmpeg)") == "ok"
+    assert app_no_embed.download_one(0, item_a, str(dl_dir), app_no_embed.snapshot_download_options()) == "ok"
 
     alpha_subs = [dl_dir / f for f in os.listdir(dl_dir) if f.endswith(".en.srt")]
     assert len(alpha_subs) == 1
@@ -195,7 +195,7 @@ def test_two_same_index_videos_in_one_folder_keep_only_their_own_subtitles(
         sub_lang="English Only",
     )
     item_b = make_video_item(1, 1, media_server.url("/vid-b"), title="Beta [01]")
-    assert app_embed.download_one(1, item_b, str(dl_dir), "720p (FFmpeg)") == "ok"
+    assert app_embed.download_one(1, item_b, str(dl_dir), app_embed.snapshot_download_options()) == "ok"
 
     # Alpha's sidecar subtitle survived untouched; Beta's own sidecar was cleaned up after embed
     remaining_subs = [f for f in os.listdir(dl_dir) if f.endswith((".srt", ".vtt"))]
@@ -208,7 +208,7 @@ def test_two_same_index_videos_in_one_folder_keep_only_their_own_subtitles(
     assert "SUBTITLE_FOR_ALPHA_ONLY" not in beta_sub_text
 
     # Now re-run Alpha with embedding enabled: embeds only Alpha's subtitle and removes only Alpha's sidecar
-    assert app_embed.download_one(0, item_a, str(dl_dir), "720p (FFmpeg)") == "ok"
+    assert app_embed.download_one(0, item_a, str(dl_dir), app_embed.snapshot_download_options()) == "ok"
     assert [f for f in os.listdir(dl_dir) if f.endswith((".srt", ".vtt"))] == []
 
     alpha_video = next(dl_dir / f for f in os.listdir(dl_dir) if "Alpha" in f and f.endswith(".mp4"))
@@ -243,7 +243,7 @@ def test_auto_translate_keeps_bare_srt_copy_when_not_embedding(
     )
     item = make_video_item(0, 1, media_server.url("/trans-vid"), title="Translate [01]")
 
-    assert app.download_one(0, item, str(dl_dir), "720p (FFmpeg)") == "ok"
+    assert app.download_one(0, item, str(dl_dir), app.snapshot_download_options()) == "ok"
     video_file = next(dl_dir / f for f in os.listdir(dl_dir) if f.endswith(".mp4"))
     base = video_file.with_suffix("")
     assert (base.with_suffix(".ar.srt")).is_file()
@@ -281,7 +281,7 @@ def test_embedded_subtitle_extraction_translate_and_bare_srt_cleanup_keep_workin
     )
     item = make_video_item(0, 1, media_server.url("/emb-vid"), title="Course [01]")
 
-    outcome = app.download_one(0, item, str(dl_dir), "720p (FFmpeg)")
+    outcome = app.download_one(0, item, str(dl_dir), app.snapshot_download_options())
 
     assert outcome == "ok"
     # Own .srt (bare), .ar.srt, and .en.srt were cleaned up after embed; unrelated survived
@@ -312,12 +312,12 @@ def test_audio_only_conversion_succeeds_for_audio_and_fails_when_mp3_conversion_
     ok_item = make_video_item(0, 1, media_server.url("/good-audio"), title="Good Song")
     fail_item = make_video_item(1, 1, media_server.url("/bad-audio"), title="Silent Video")
 
-    assert app.download_one(0, ok_item, str(ok_dir), "Audio Only (MP3)") == "ok"
+    assert app.download_one(0, ok_item, str(ok_dir), app.snapshot_download_options()) == "ok"
     mp3s = [f for f in os.listdir(ok_dir) if f.endswith(".mp3")]
     assert len(mp3s) == 1
     assert (ok_dir / mp3s[0]).stat().st_size > 0
 
-    assert app.download_one(1, fail_item, str(fail_dir), "Audio Only (MP3)") == "failed"
+    assert app.download_one(1, fail_item, str(fail_dir), app.snapshot_download_options()) == "failed"
     assert [f for f in os.listdir(fail_dir) if f.endswith(".mp3")] == []
 
 
@@ -330,13 +330,13 @@ def test_audio_only_second_run_reuses_existing_mp3_without_redownloading(
     app = make_headless_app(save_dir=tmp_path, quality="Audio Only (MP3)")
     item = make_video_item(0, 1, media_server.url("/reuse-audio"), title="Cached Song")
 
-    assert app.download_one(0, item, str(tmp_path), "Audio Only (MP3)") == "ok"
+    assert app.download_one(0, item, str(tmp_path), app.snapshot_download_options()) == "ok"
     assert media_server.request_count("/reuse-audio.mp4") == 1
     mp3_files = [tmp_path / f for f in os.listdir(tmp_path) if f.endswith(".mp3")]
     assert len(mp3_files) == 1
     original_bytes = mp3_files[0].read_bytes()
 
-    assert app.download_one(0, item, str(tmp_path), "Audio Only (MP3)") == "ok"
+    assert app.download_one(0, item, str(tmp_path), app.snapshot_download_options()) == "ok"
     assert media_server.request_count("/reuse-audio.mp4") == 1
     assert mp3_files[0].read_bytes() == original_bytes
 
@@ -367,7 +367,7 @@ def test_embed_subtitles_preserves_unembedded_language_sidecars(
     )
     item = make_video_item(0, 1, media_server.url("/all-lang-vid"), title="Polyglot")
 
-    assert app.download_one(0, item, str(dl_dir), "720p (FFmpeg)") == "ok"
+    assert app.download_one(0, item, str(dl_dir), app.snapshot_download_options()) == "ok"
     remaining_subs = sorted(f for f in os.listdir(dl_dir) if f.endswith((".srt", ".vtt")))
     assert len(remaining_subs) == 1
     assert remaining_subs[0].endswith(".fr.srt")
