@@ -2029,7 +2029,6 @@ class YouTubeDownloaderApp(ctk.CTk):
         quality = options.quality
         opts = {
             'outtmpl': os.path.join(save_dir, f'{index_str} - %(title)s.%(ext)s'),
-            'nocheckcertificate': True,
             'ignoreerrors': True,
             'continuedl': True,
             'quiet': True,

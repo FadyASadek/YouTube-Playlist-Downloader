@@ -94,6 +94,20 @@ def test_get_ydl_opts_sets_retry_timeout_and_sleep_functions_for_every_quality(t
     }
 
 
+@pytest.mark.parametrize(
+    "quality",
+    [internal for _, internal in gui.QUALITY_OPTIONS],
+)
+def test_download_ydl_keeps_tls_certificate_verification_enabled(tmp_path, quality):
+    app = make_headless_app(disable_proxy=False)
+    opts = app.get_ydl_opts(gui.DownloadOptions(quality=quality, subtitles=True), str(tmp_path), 1)
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        assert not ydl.params.get("nocheckcertificate")
+        assert not ydl.params.get("prefer_insecure")
+        assert not ydl.params.get("legacyserverconnect")
+
+
 def test_metadata_ydl_instances_use_socket_timeout(monkeypatch, tmp_path):
     seen_opts = []
 
