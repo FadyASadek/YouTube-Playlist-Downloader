@@ -11,10 +11,11 @@ English | [العربية](README.ar.md)
 ## Features
 
 - Load videos, playlists, or several links at once by pasting them.
-- Choose which videos in a playlist to download.
+- Choose which videos in a playlist to download, with each video's length shown in the list.
 - Save video in 1080p, 720p, or 480p, or audio as MP3.
 - Run up to five downloads at the same time, and add more while they run.
 - Cancel and continue later from partly downloaded files.
+- Download finished videos again safely; the old file is replaced only after the new download completes.
 - Download subtitles in Arabic, English, or all languages, and embed Arabic and English in the video.
 - Translate English captions to Arabic when a video has no Arabic captions.
 - Skip private and removed videos, and retry failed ones.
@@ -24,11 +25,11 @@ English | [العربية](README.ar.md)
 - **Windows.** Tested on Windows 11.
 - **Python 3.11 or newer.**
 - **FFmpeg.** Required for every quality, including MP3.
-- **Deno** (recommended). yt-dlp uses it for full YouTube support; without it, some formats may be missing. See the [yt-dlp guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+- **JavaScript runtime** (recommended): **Deno 2.3+**, **Node 22+**, or **Bun 1.2.11+** (along with `yt-dlp[default]`, which installs `yt-dlp-ejs`). The app uses Deno first, then Node, then Bun for full YouTube support; without one, some formats may be missing. See the [yt-dlp guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
 
 ## Installation
 
-1. Install Python, FFmpeg, and Deno:
+1. Install Python, FFmpeg, and a JavaScript runtime (Deno is shown below; if you already have Node 22+ or Bun 1.2.11+, you can skip Deno):
 
    ```powershell
    winget install Python.Python.3.13
@@ -68,6 +69,8 @@ English | [العربية](README.ar.md)
 
 **While downloading.** Paste another link and click **Add N videos** to queue it. **Cancel** stops the session; **Download** continues it from the partly downloaded files.
 
+**Downloading again.** Finished rows stay unticked with an active checkbox. Tick one or more finished videos, click **Download again (N)** in the list header, and confirm. The app downloads into a temporary staging folder inside the target directory and replaces the old file only after the new copy is complete, including translating and embedding the subtitles, so a failed or cancelled run leaves the old file untouched.
+
 **Quality.** The app checks the first selected video before it starts. If that video does not have the chosen quality, the app stops and lists the qualities it has.
 
 **Files.** Videos are saved as `01 - Title.mkv`, numbered by playlist position, and audio as `.mp3`. A single link saves directly into the chosen folder. When you load several links, or add links to an existing list, each one gets its own subfolder.
@@ -81,7 +84,7 @@ English | [العربية](README.ar.md)
 | **Put subtitles inside the video file** | On | Adds Arabic and English as selectable tracks. |
 | **Add the video's picture to the file** | Off | Embeds the thumbnail. |
 
-The **Settings** window also shows the **Activity log**, with the details of every error. Preferences are stored in `settings.json` next to the script.
+The **Settings** window also shows a **Versions** card (the installed **yt-dlp**, **FFmpeg**, and **JavaScript** runtime versions, including why a runtime is not used if it is too old or `yt-dlp-ejs` is missing) and the **Activity log**, with errors and yt-dlp warnings. Preferences are stored in `settings.json` next to the script.
 
 ## Subtitles
 
@@ -91,6 +94,8 @@ Subtitles are **Off** by default. With **Arabic** or **Arabic + English**, a vid
 
 With **All languages**, languages other than Arabic and English stay as `.srt` files next to the video.
 
+With **Audio (MP3)**, subtitles are skipped while **Put subtitles inside the video file** is on; turn it off in **Settings** to save them as separate `.srt` files.
+
 ## Troubleshooting
 
 | Message or symptom | What to do |
@@ -98,7 +103,7 @@ With **All languages**, languages other than Arabic and English stay as `.srt` f
 | `FFmpeg is not installed or not in PATH!` | Run `winget install Gyan.FFmpeg` and restart the app from a new terminal, or put `ffmpeg.exe` next to the script. |
 | `Selected quality not available` | Choose one of the qualities listed in the message. |
 | Downloads start failing, or HTTP 403 | YouTube changes often. Update yt-dlp: `pip install -U "yt-dlp[default]"`. |
-| Some qualities are missing | Install Deno: `winget install DenoLand.Deno`. |
+| Some qualities are missing | Install Deno (`winget install DenoLand.Deno`), Node 22+, or Bun 1.2.11+, and install yt-dlp with `pip install -U "yt-dlp[default]"`. Check the **Versions** card and **Activity log** in **Settings** to see which runtime is active. |
 | `Could not load that link.` | Check that the link is correct and that the video is not private or removed. |
 | `Insufficient disk space to continue.` | Free some space or choose another folder, then click **Download** again. |
 | Anything else | Copy the **Activity log** from **Settings** and [open an issue](https://github.com/FadyASadek/YouTube-Playlist-Downloader/issues). |
@@ -106,6 +111,8 @@ With **All languages**, languages other than Arabic and English stay as `.srt` f
 ## Development
 
 The app is a single file, `youtube_downloader_gui.py`, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter), and FFmpeg.
+
+Ideas for Node/Bun detection, yt-dlp warning logs, video lengths, safe redownloads, and the Versions card came from Kareem Elawamy.
 
 Run the tests:
 

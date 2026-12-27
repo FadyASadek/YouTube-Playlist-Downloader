@@ -21,10 +21,11 @@
 ## الميزات
 
 - تحميل فيديو أو قائمة تشغيل أو عدة روابط دفعة واحدة بمجرد لصقها.
-- اختيار الفيديوهات التي تريدها من قائمة التشغيل.
+- اختيار الفيديوهات التي تريدها من قائمة التشغيل، مع عرض مدة كل فيديو في القائمة.
 - حفظ الفيديو بجودة 1080p أو 720p أو 480p، أو حفظ الصوت بصيغة MP3.
 - تشغيل حتى خمسة تحميلات في الوقت نفسه، وإضافة المزيد أثناء عملها.
 - إيقاف التحميل ومتابعته لاحقاً من الملفات غير المكتملة.
+- إعادة تحميل الفيديوهات المكتملة بأمان؛ لا يُستبدل الملف القديم إلا بعد اكتمال التحميل الجديد.
 - تحميل الترجمة بالعربية أو الإنجليزية أو بجميع اللغات، ودمج العربية والإنجليزية داخل الفيديو.
 - ترجمة النص الإنجليزي إلى العربية عندما لا تتوفر ترجمة عربية.
 - تخطي الفيديوهات الخاصة والمحذوفة، وإعادة محاولة ما فشل منها.
@@ -34,11 +35,11 @@
 - نظام **Windows**. اختُبر على Windows 11.
 - **Python 3.11 أو أحدث**.
 - **FFmpeg**: مطلوب لجميع الجودات، بما فيها MP3.
-- **Deno** (يُوصى به): يستخدمه yt-dlp لدعم YouTube بالكامل، ومن دونه قد تغيب بعض الجودات. راجع [دليل yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+- **بيئة تشغيل JavaScript** (يُوصى بها): **Deno 2.3+** أو **Node 22+** أو **Bun 1.2.11+** (مع حزمة <span dir="ltr">`yt-dlp[default]`</span> التي تثبّت <span dir="ltr">`yt-dlp-ejs`</span>). يختار التطبيق Deno أولاً ثم Node ثم Bun لدعم YouTube بالكامل، ومن دونها قد تغيب بعض الجودات. راجع [دليل yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
 
 ## التثبيت
 
-**1.** ثبّت Python وFFmpeg وDeno:
+**1.** ثبّت Python وFFmpeg وبيئة تشغيل JavaScript (المثال أدناه يثبّت Deno؛ وإن كان لديك Node 22+ أو Bun 1.2.11+ فيمكنك تخطي تثبيت Deno):
 
 </div>
 
@@ -110,6 +111,8 @@ python youtube_downloader_gui.py
 
 **أثناء التحميل:** الصق رابطاً آخر واضغط **Add N videos** لإضافته إلى قائمة الانتظار. يوقف **Cancel** الجلسة، ويتابعها **Download** من الملفات غير المكتملة.
 
+**إعادة التحميل:** تبقى الفيديوهات المكتملة غير محددة مع بقاء مربع الاختيار مفعّلاً. حدّد فيديو مكتملاً أو أكثر واضغط **Download again (N)** في أعلى القائمة ثم أكّد الطلب. يحمّل التطبيق النسخة الجديدة في مجلد مؤقت داخل مجلد الحفظ ولا يستبدل الملف القديم إلا بعد اكتمال النسخة الجديدة، بما في ذلك ترجمة النص ودمج الترجمة، فيبقى الملف القديم سليماً عند الفشل أو الإلغاء.
+
 **الجودة:** يفحص التطبيق أول فيديو محدد قبل البدء. إن لم تتوفر فيه الجودة المختارة، يتوقف ويعرض الجودات المتاحة.
 
 **الملفات:** تُحفظ الفيديوهات بالاسم <span dir="ltr">`01 - Title.mkv`</span> حسب ترتيبها في القائمة، ويُحفظ الصوت بصيغة <span dir="ltr">`.mp3`</span>. يُحفظ الرابط الواحد مباشرة في المجلد المختار. وعند تحميل عدة روابط، أو إضافة روابط إلى قائمة موجودة، يُنشأ مجلد فرعي لكل رابط.
@@ -123,7 +126,7 @@ python youtube_downloader_gui.py
 | **Put subtitles inside the video file** | مفعّل | يضيف العربية والإنجليزية كمسارين قابلين للاختيار. |
 | **Add the video's picture to the file** | معطّل | يضمّن الصورة المصغّرة. |
 
-تعرض نافذة **Settings** أيضاً **Activity log**، وفيه تفاصيل كل خطأ. تُحفظ التفضيلات في <span dir="ltr">`settings.json`</span> بجانب ملف التطبيق.
+تعرض نافذة **Settings** أيضاً بطاقة **Versions** (إصدارات **yt-dlp** و**FFmpeg** وبيئة **JavaScript**، مع سبب عدم استخدامها إن كان الإصدار قديماً أو كانت حزمة <span dir="ltr">`yt-dlp-ejs`</span> غير مثبّتة) و**Activity log** الذي يعرض الأخطاء وتحذيرات yt-dlp. تُحفظ التفضيلات في <span dir="ltr">`settings.json`</span> بجانب ملف التطبيق.
 
 ## الترجمة
 
@@ -133,6 +136,8 @@ python youtube_downloader_gui.py
 
 عند اختيار **All languages**، تبقى اللغات الأخرى غير العربية والإنجليزية ملفات <span dir="ltr">`.srt`</span> بجانب الفيديو.
 
+عند اختيار **Audio (MP3)**، تُتخطى الترجمة ما دام خيار **Put subtitles inside the video file** مفعّلاً؛ عطّله من **Settings** لحفظها ملفات <span dir="ltr">`.srt`</span> منفصلة.
+
 ## استكشاف الأخطاء وإصلاحها
 
 | الرسالة أو العَرَض | الحل |
@@ -140,7 +145,7 @@ python youtube_downloader_gui.py
 | <span dir="ltr">`FFmpeg is not installed or not in PATH!`</span> | نفّذ <span dir="ltr">`winget install Gyan.FFmpeg`</span> وأعد تشغيل التطبيق من طرفية جديدة، أو ضع <span dir="ltr">`ffmpeg.exe`</span> بجانب ملف التطبيق. |
 | <span dir="ltr">`Selected quality not available`</span> | اختر إحدى الجودات المذكورة في الرسالة. |
 | بدأ التحميل يفشل، أو ظهر HTTP 403 | يتغير YouTube كثيراً. حدّث yt-dlp: <span dir="ltr">`pip install -U "yt-dlp[default]"`</span>. |
-| بعض الجودات غير موجودة | ثبّت Deno: <span dir="ltr">`winget install DenoLand.Deno`</span>. |
+| بعض الجودات غير موجودة | ثبّت Deno (<span dir="ltr">`winget install DenoLand.Deno`</span>) أو Node 22+ أو Bun 1.2.11+، وثبّت yt-dlp بالأمر <span dir="ltr">`pip install -U "yt-dlp[default]"`</span>. راجع بطاقة **Versions** و**Activity log** في **Settings** لمعرفة بيئة التشغيل الفعالة. |
 | <span dir="ltr">`Could not load that link.`</span> | تأكد من صحة الرابط ومن أن الفيديو ليس خاصاً أو محذوفاً. |
 | <span dir="ltr">`Insufficient disk space to continue.`</span> | وفّر مساحة أو اختر مجلداً آخر، ثم اضغط **Download** مجدداً. |
 | أي مشكلة أخرى | انسخ **Activity log** من **Settings** و[افتح بلاغاً](https://github.com/FadyASadek/YouTube-Playlist-Downloader/issues). |
@@ -148,6 +153,8 @@ python youtube_downloader_gui.py
 ## التطوير
 
 يتكوّن التطبيق من ملف واحد هو <span dir="ltr">`youtube_downloader_gui.py`</span>، ويعتمد على [yt-dlp](https://github.com/yt-dlp/yt-dlp) و[CustomTkinter](https://github.com/TomSchimansky/CustomTkinter) وFFmpeg.
+
+جاءت أفكار دعم Node وBun، وعرض تحذيرات yt-dlp، ومدة الفيديو، وإعادة التحميل الآمن، وبطاقة الإصدارات من Kareem Elawamy.
 
 لتشغيل الاختبارات:
 

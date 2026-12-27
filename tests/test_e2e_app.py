@@ -811,10 +811,12 @@ def test_e2e_150_percent_scaling_truncates_titles_and_folder_to_fit(e2e_app, tmp
         en_item = make_video_item(
             0, 1, "http://127.0.0.1/en",
             title="System Design #01 - What Is Distributed System Architecture and Scalability Fundamentals in Modern Cloud Systems",
+            duration=5025,
         )
         ar_item = make_video_item(
             1, 2, "http://127.0.0.1/ar",
             title="شرح تصميم الأنظمة الموزعة وقواعد البيانات العلائقية وغير العلائقية بالتفصيل الكامل للمبتدئين والمحترفين",
+            duration=360000,
         )
         e2e_app.fetched_entries = [en_item, ar_item]
         e2e_app.populate_video_list([en_item, ar_item])
@@ -836,6 +838,12 @@ def test_e2e_150_percent_scaling_truncates_titles_and_folder_to_fit(e2e_app, tmp
         assert ar_text.endswith("...\u200f")
         assert scaled_font.measure(en_text) <= en_lbl.winfo_width()
         assert scaled_font.measure(ar_text) <= ar_lbl.winfo_width()
+        for key in (0, 1):
+            title_w = e2e_app.video_list_labels[key]
+            dur_w = e2e_app.video_list_duration_labels[key]
+            status_w = e2e_app.video_list_status_labels[key]
+            assert title_w.winfo_rootx() + title_w.winfo_width() <= dur_w.winfo_rootx()
+            assert dur_w.winfo_rootx() + dur_w.winfo_width() <= status_w.winfo_rootx()
         assert e2e_app._available_folder_chars() <= 60
     finally:
         ctk.set_widget_scaling(1.0)
@@ -915,7 +923,7 @@ def test_e2e_retry_does_not_redownload_finished_videos(
     assert len(e2e_app.failed_videos) == 1
     assert any(kind == "askyesno" and title == "Retry Failed" for kind, title, _ in isolated_env.calls)
     assert e2e_app.video_list_vars[0].get() is False
-    assert e2e_app.video_list_checks[0].cget("state") == "disabled"
+    assert e2e_app.video_list_checks[0].cget("state") == "normal"
     assert e2e_app.video_list_vars[1].get() is True
     assert e2e_app.main_action_btn.cget("text") == "Download 1 video"
 
@@ -932,3 +940,167 @@ def test_e2e_retry_does_not_redownload_finished_videos(
     assert e2e_app.done_count == 1
     assert e2e_app.failed_videos == []
     assert len([f for f in os.listdir(out_dir) if f.endswith(".mp4")]) == 2
+
+
+def test_e2e_length_column_renders_and_progress_bar_spans_three_columns(e2e_app, tmp_path):
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    items = [
+        make_video_item(0, 1, "http://127.0.0.1/d0", title="No Length", duration=None),
+        make_video_item(1, 2, "http://127.0.0.1/d1", title="Short Clip", duration=65.8),
+        make_video_item(2, 3, "http://127.0.0.1/d2", title="Long Talk", duration=5025),
+    ]
+    e2e_app.fetched_entries = list(items)
+    e2e_app.populate_video_list(items)
+    e2e_app.update_idletasks()
+    e2e_app.update()
+
+    assert e2e_app.video_list_duration_labels[0].cget("text") == ""
+    assert e2e_app.video_list_duration_labels[1].cget("text") == "1:05"
+    assert e2e_app.video_list_duration_labels[2].cget("text") == "1:23:45"
+
+    for key in (0, 1, 2):
+        title_w = e2e_app.video_list_labels[key]
+        dur_w = e2e_app.video_list_duration_labels[key]
+        status_w = e2e_app.video_list_status_labels[key]
+        assert title_w.winfo_rootx() + title_w.winfo_width() <= dur_w.winfo_rootx()
+        assert dur_w.winfo_rootx() + dur_w.winfo_width() <= status_w.winfo_rootx()
+
+    e2e_app.update_video_status(1, "downloading", percent=0.5)
+    e2e_app.update()
+    bar_info = e2e_app.video_list_prog_bars[1].grid_info()
+    assert int(bar_info["column"]) == 1
+    assert int(bar_info["columnspan"]) == 3
+
+
+def test_e2e_redownload_flow_replaces_file_in_real_window(
+    e2e_app, tmp_path, media_server, sample_media, isolated_env
+):
+    old_bytes = sample_media["mp4_no_audio_bytes"]
+    new_bytes = sample_media["mp4_audio_bytes"]
+    payload_state = {"data": old_bytes}
+
+    def serve_media(req, _count):
+        body = payload_state["data"]
+        req.send_response(200)
+        req.send_header("Content-Type", "video/mp4")
+        req.send_header("Content-Length", str(len(body)))
+        req.send_header("Connection", "close")
+        req.end_headers()
+        req.wfile.write(body)
+
+    media_server.add_html_video("/e2e-rd", "E2E Redownload", "/e2e-rd.mp4")
+    media_server.add_route("/e2e-rd.mp4", serve_media)
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    item = make_video_item(0, 1, media_server.url("/e2e-rd"), title="E2E Redownload", duration=95)
+    e2e_app.fetched_entries = [item]
+    e2e_app.populate_video_list([item])
+    e2e_app.update()
+
+    # Initial download succeeds; done row keeps an enabled, unticked checkbox and hides Download again
+    assert not _run_app_download(e2e_app)
+    mp4s = [out_dir / f for f in os.listdir(out_dir) if f.endswith(".mp4")]
+    assert len(mp4s) == 1
+    out_file = mp4s[0]
+    assert out_file.read_bytes() == old_bytes
+    assert e2e_app.video_list_vars[0].get() is False
+    assert e2e_app.video_list_checks[0].cget("state") == "normal"
+    assert e2e_app.redownload_btn.winfo_manager() == ""
+
+    # Ticking the done row reveals "Download again (1)" while main Download stays disabled
+    e2e_app.video_list_vars[0].set(True)
+    e2e_app.on_row_check_toggle()
+    e2e_app.update()
+    assert e2e_app.redownload_btn.winfo_manager() != ""
+    assert e2e_app.redownload_btn.cget("text") == "Download again (1)"
+    assert e2e_app.main_action_btn.cget("state") == "disabled"
+
+    # Confirming redownload hides button, fetches updated payload, replaces file bytes, cleans staging
+    payload_state["data"] = new_bytes
+    isolated_env.askyesno_return = True
+    e2e_app.redownload_selected()
+    e2e_app.update()
+    assert e2e_app.redownload_btn.winfo_manager() == ""
+    assert not _run_until(
+        e2e_app,
+        lambda: not e2e_app.is_downloading
+        and e2e_app.download_thread is not None
+        and not e2e_app.download_thread.is_alive(),
+        timeout_ms=20000,
+    )
+    e2e_app.update()
+
+    assert out_file.read_bytes() == new_bytes
+    assert media_server.request_count("/e2e-rd.mp4") == 2
+    assert e2e_app.row_status[0] == "done"
+    assert e2e_app.video_list_vars[0].get() is False
+    assert e2e_app.video_list_checks[0].cget("state") == "normal"
+    assert e2e_app.redownload_btn.winfo_manager() == ""
+    assert [n for n in os.listdir(out_dir) if n.startswith(".rd-")] == []
+
+
+def test_e2e_settings_versions_card_populates_rechecks_ffmpeg_and_fits_min_size(
+    monkeypatch, e2e_app
+):
+    ffmpeg_calls = {"n": 0}
+    ffmpeg_gate = threading.Event()
+
+    def fake_ffmpeg():
+        ffmpeg_calls["n"] += 1
+        ffmpeg_gate.wait(timeout=5.0)
+        return f"9.0.{ffmpeg_calls['n']}"
+
+    monkeypatch.setattr(gui, "detect_ffmpeg_version", fake_ffmpeg)
+    monkeypatch.setattr(
+        gui,
+        "format_js_runtime_status",
+        lambda: "Node 24.14.1, not used: yt-dlp-ejs is not installed",
+    )
+
+    e2e_app.open_settings()
+    win = e2e_app.settings_window
+    win.geometry("+30000+30000")
+    e2e_app.update()
+
+    # Shows "Checking..." while background thread is still running
+    assert e2e_app.version_labels["ffmpeg"].cget("text") == "Checking..."
+
+    ffmpeg_gate.set()
+    assert not _run_until(
+        e2e_app,
+        lambda: e2e_app.version_labels["ffmpeg"].cget("text") == "9.0.1",
+        timeout_ms=5000,
+    )
+    assert e2e_app.version_labels["yt_dlp"].cget("text") == gui.get_ytdlp_version()
+    assert e2e_app.version_labels["js"].cget("text") == "Node 24.14.1, not used: yt-dlp-ejs is not installed"
+
+    # At minimum size (460x580), Activity log and Close button remain visible inside the window
+    win.geometry("460x580+30000+30000")
+    e2e_app.update_idletasks()
+    e2e_app.update()
+    log_box = e2e_app.settings_log_box
+    close_btn = e2e_app.settings_close_btn
+    assert log_box.winfo_height() >= 60
+    close_bottom = (close_btn.winfo_rooty() - win.winfo_rooty()) + close_btn.winfo_height()
+    assert close_bottom <= win.winfo_height()
+
+    # Closing and reopening Settings checks FFmpeg again
+    e2e_app.close_settings()
+    e2e_app.update()
+    e2e_app.open_settings()
+    win.geometry("+30000+30000")
+    assert not _run_until(
+        e2e_app,
+        lambda: e2e_app.version_labels["ffmpeg"].cget("text") == "9.0.2",
+        timeout_ms=5000,
+    )
+    assert ffmpeg_calls["n"] == 2
+
+    e2e_app.close_settings()
+    e2e_app.update()

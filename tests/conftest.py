@@ -405,7 +405,10 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.settings_window = None
     app._settings_open = False
     app.settings_log_box = None
+    app.settings_close_btn = None
     app._settings_log_lines = 0
+    app.version_labels = {}
+    app._versions_token = 0
     app.fetched_entries = []
     app.loaded_urls = set()
     app.list_finished = False
@@ -425,6 +428,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
 
     app.video_list_rows = {}
     app.video_list_labels = {}
+    app.video_list_duration_labels = {}
     app.video_list_status_labels = {}
     app.video_list_prog_bars = {}
     app.video_list_titles = {}
@@ -433,6 +437,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.row_status = {}
     app.completed_keys = set()
     app.skipped_keys = set()
+    app.redownload_keys = set()
     app.empty_state_label = None
 
     app.dl_cond = threading.Condition()
@@ -440,6 +445,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.workers_enabled = False
     app.job_queue = deque()
     app.queued_keys = set()
+    app.logged_ytdlp_warnings = set()
     app.active_progress = {}
     app.active_speed = {}
     app.failed_videos = []
@@ -468,6 +474,8 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.select_all_var = FakeVar(False)
 
     app.select_all_check = FakeWidget(text="All (0 videos)", state="disabled")
+    app.redownload_btn = FakeWidget(state="normal", text="")
+    app.redownload_btn.visible = False
     app.clear_btn = FakeWidget(state="disabled")
     app.video_list_frame = FakeScrollableFrame()
     app.status_label = FakeWidget(text="Ready")
@@ -497,6 +505,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
         app.status_updates.append((key, status, percent))
 
     app.update_video_status = update_video_status
+    app._show_empty_state = lambda: None
 
     if disable_proxy:
         orig_get_ydl_opts = app.get_ydl_opts
@@ -511,11 +520,14 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     return app
 
 
-def make_video_item(key, index, url, title="Test Video", playlist="Test Playlist", subdir=None):
+def make_video_item(key, index, url, title="Test Video", playlist="Test Playlist", subdir=None, duration=None):
+    entry = {"url": url, "title": title}
+    if duration is not None:
+        entry["duration"] = duration
     return {
         "key": key,
         "index": index,
-        "entry": {"url": url, "title": title},
+        "entry": entry,
         "playlist": playlist,
         "subdir": subdir,
     }
