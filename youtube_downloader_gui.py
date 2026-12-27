@@ -60,51 +60,6 @@ def ensure_ffmpeg_in_path():
 
 ensure_ffmpeg_in_path()
 
-def detect_js_runtimes():
-    """Auto-detect installed JS runtimes (deno, node, bun, quickjs) for yt-dlp EJS YouTube challenges."""
-    local_app = os.environ.get('LOCALAPPDATA', '')
-    user_home = os.path.expanduser('~')
-    prog_files = os.environ.get('ProgramFiles', r'C:\Program Files')
-    winget_links = os.path.join(local_app, 'Microsoft', 'WinGet', 'Links')
-
-    specs = [
-        ('deno', 'deno.exe', [
-            SCRIPT_DIR,
-            os.path.join(user_home, '.deno', 'bin'),
-            winget_links,
-        ]),
-        ('node', 'node.exe', [
-            SCRIPT_DIR,
-            os.path.join(prog_files, 'nodejs'),
-            os.path.join(local_app, 'Programs', 'nodejs'),
-            winget_links,
-        ]),
-        ('bun', 'bun.exe', [
-            SCRIPT_DIR,
-            os.path.join(user_home, '.bun', 'bin'),
-            winget_links,
-        ]),
-        ('quickjs', 'qjs.exe', [
-            SCRIPT_DIR,
-            winget_links,
-        ]),
-    ]
-
-    found = {}
-    for name, exe_name, extra_dirs in specs:
-        exe_path = shutil.which(name) or shutil.which(exe_name)
-        if not exe_path:
-            for d in extra_dirs:
-                cand = os.path.join(d, exe_name) if d else ''
-                if cand and os.path.isfile(cand):
-                    exe_path = cand
-                    break
-        if exe_path:
-            found[name] = {'path': exe_path}
-    return found
-
-DETECTED_JS_RUNTIMES = detect_js_runtimes()
-
 # Side files yt-dlp downloads besides the video/audio streams
 AUX_FILE_EXTS = {'.srt', '.vtt', '.json3', '.srv1', '.srv2', '.srv3', '.ttml', '.ass', '.lrc'}
 
@@ -713,8 +668,6 @@ class YouTubeDownloaderApp(ctk.CTk):
 
         # State variables
         self.cancel_event = threading.Event()
-        self.pause_event = threading.Event()
-        self.force_keys = set()  # videos to re-download from scratch, overwriting existing files
         self.download_thread = None
         self.save_dir = default_downloads_dir()
         self._stored_save_dir = None
@@ -1288,14 +1241,6 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.settings_log_box.configure(state="disabled")
         self._settings_log_lines = len(lines)
 
-    def configure_table_columns(self, frame):
-        """Same column widths for the table header and every row, so they line up."""
-        frame.grid_columnconfigure(0, minsize=40)
-        frame.grid_columnconfigure(1, minsize=40)
-        frame.grid_columnconfigure(2, weight=1)
-        frame.grid_columnconfigure(3, minsize=80)
-        frame.grid_columnconfigure(4, minsize=200)
-
     def create_context_menu(self):
         self.context_menu = tk.Menu(self, tearoff=0)
         self.context_menu.add_command(label="Paste", command=self.paste_url)
@@ -1303,14 +1248,6 @@ class YouTubeDownloaderApp(ctk.CTk):
 
     def show_context_menu(self, event):
         self.context_menu.tk_popup(event.x_root, event.y_root)
-
-    def on_subs_toggle(self):
-        is_enabled = self.subtitles_var.get()
-        state = "normal" if is_enabled else "disabled"
-        self.auto_subs_check.configure(state=state)
-        self.embed_subs_check.configure(state=state)
-        self.sub_lang_menu.configure(state=state)
-        self.save_settings()
 
     def save_settings(self):
         settings = {
@@ -1392,22 +1329,6 @@ class YouTubeDownloaderApp(ctk.CTk):
         if self.save_dir and os.path.isdir(self.save_dir):
             os.startfile(self.save_dir)
         else:
-            messagebox.showerror("Error", "Save directory not set or does not exist.")
-
-    def select_all(self):
-        for var in self.video_list_vars.values():
-            var.set(True)
-        self.update_selection_count()
-
-    def deselect_all(self):
-        for var in self.video_list_vars.values():
-            var.set(False)
-        self.update_selection_count()
-
-    def update_selection_count(self):
-        total = len(self.video_list_vars)
-        selected = sum(1 for var in self.video_list_vars.values() if var.get())
-        self.list_count_label.configure(text=f"{total} · {selected} selected" if total else "")
             messagebox.showerror("Error", "Save folder does not exist.")
 
     def browse_directory(self):
@@ -1991,8 +1912,6 @@ class YouTubeDownloaderApp(ctk.CTk):
             if not self.fetched_entries:
                 return
 
-            with self.dl_cond:
-                waiting = {job[0] for job in self.job_queue} | set(self.active_progress)
             for item in self.fetched_entries:
                 key = item['key']
                 var = self.video_list_vars.get(key)
@@ -2077,8 +1996,6 @@ class YouTubeDownloaderApp(ctk.CTk):
 
     def spawn_workers_locked(self):
         """Start workers up to the parallel limit. Caller must hold self.dl_cond."""
-        if self.pause_event.is_set():
-            return  # Continue starts them again
         needed = min(self.max_parallel - self.worker_count, len(self.job_queue))
         spawned = max(0, needed)
         for _ in range(spawned):
@@ -2127,10 +2044,6 @@ class YouTubeDownloaderApp(ctk.CTk):
                 'extractor': self.wait_before_retry,
             },
         }
-        if DETECTED_JS_RUNTIMES:
-            opts['js_runtimes'] = DETECTED_JS_RUNTIMES
-        if logger is not None:
-            opts['logger'] = logger
 
         if "1080p" in quality:
             opts['format'] = 'bestvideo[height<=1080]+bestaudio/best[height<=1080]/best'
@@ -2190,8 +2103,6 @@ class YouTubeDownloaderApp(ctk.CTk):
         def hook(d):
             if self.cancel_event.is_set():
                 raise CancelDownloadException("Download cancelled by user.")
-            if self.pause_event.is_set():
-                raise PauseDownloadException("Download paused by user.")
 
             filename = d.get('filename') or ''
             # Subtitle downloads also report progress; they must not count as video/audio streams
@@ -2482,7 +2393,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         try:
             while True:
                 with self.dl_cond:
-                    if self.cancel_event.is_set() or self.pause_event.is_set() or not self.job_queue:
+                    if self.cancel_event.is_set() or not self.job_queue:
                         break
                     key, item, save_dir, options = self.job_queue.popleft()
                     self.active_progress[key] = 0.0
@@ -2663,13 +2574,6 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.completed_keys.add(key)
             self.update_video_status(key, 'done')
             return 'ok'
-        except PauseDownloadException:
-            # The old file was already replaced when the download began, so Continue resumes normally
-            with self.dl_cond:
-                self.force_keys.discard(key)
-            self.update_video_status(key, "⏸")
-            self.log_message(f"Paused: {title}")
-            return 'paused'
         except CancelDownloadException:
             self.update_video_status(key, 'cancelled')
             self.log_message(f"Cancelled: {title}")
