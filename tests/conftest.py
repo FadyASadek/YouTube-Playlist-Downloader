@@ -23,46 +23,65 @@ class FakeVar:
 
 
 class FakeWidget:
-    """Records configure() updates at the Tk widget boundary."""
+    """Records configure() and grid visibility updates at the Tk widget boundary."""
 
     def __init__(self, **initial):
         self.config = dict(initial)
+        self.visible = True
 
     def configure(self, **kwargs):
         self.config.update(kwargs)
 
+    def cget(self, key):
+        return self.config.get(key)
+
     def set(self, value):
         self.config['value'] = value
 
+    def grid(self, *args, **kwargs):
+        self.visible = True
 
-class FakeDirEntry(FakeWidget):
-    def __init__(self, path=""):
-        super().__init__(state="readonly")
-        self._path = path
+    def grid_remove(self):
+        self.visible = False
 
-    def get(self):
-        return self._path
-
-    def set_path(self, path):
-        self._path = path
+    def destroy(self):
+        self.visible = False
 
 
-class FakeTextbox(FakeWidget):
+class FakeEntry(FakeWidget):
     def __init__(self, text=""):
         super().__init__(state="normal")
         self._text = text
+        self._cursor = len(text)
 
-    def get(self, _start, _end):
+    def _resolve_index(self, index):
+        if index in ("end", "END"):
+            return len(self._text)
+        if index in ("insert", "INSERT"):
+            return self._cursor
+        return max(0, min(len(self._text), int(index)))
+
+    def get(self):
         return self._text
 
-    def delete(self, _start, _end):
-        self._text = ""
+    def delete(self, start, end=None):
+        s = self._resolve_index(start)
+        e = self._resolve_index(end) if end is not None else min(len(self._text), s + 1)
+        self._text = self._text[:s] + self._text[e:]
+        self._cursor = min(self._cursor, len(self._text))
 
-    def insert(self, _index, text):
-        self._text += text
+    def insert(self, index, text):
+        pos = self._resolve_index(index)
+        self._text = self._text[:pos] + text + self._text[pos:]
+        self._cursor = pos + len(text)
 
-    def see(self, _index):
-        pass
+
+class FakeScrollableFrame(FakeWidget):
+    def winfo_children(self):
+        return []
+
+    def winfo_width(self):
+        return 680
 
 
 class DialogRecorder:
@@ -380,12 +399,41 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
 
     app.cancel_event = threading.Event()
     app.download_thread = None
+    app.save_dir = str(save_dir)
+    app._stored_save_dir = str(save_dir) if save_dir else None
+    app.log_buffer = deque(maxlen=gui.LOG_MAX_LINES)
+    app.settings_window = None
+    app._settings_open = False
+    app.settings_log_box = None
+    app._settings_log_lines = 0
     app.fetched_entries = []
-    app.total_videos = 0
-    app.playlist_estimated_size = "Unknown"
+    app.loaded_urls = set()
+    app.list_finished = False
+    app.is_loading = False
+    app._load_token = 0
+    app._render_token = 0
+    app._pending_render_items = deque()
+    app._render_show_headers = False
+    app._render_active = False
+    app._render_after_id = None
+    app._resize_after_id = None
+    app._last_list_width = 0
+    app._row_font = None
+    app._status_font = None
+    app._header_font = None
+    app._pending_quality_error = None
+
+    app.video_list_rows = {}
     app.video_list_labels = {}
+    app.video_list_status_labels = {}
+    app.video_list_prog_bars = {}
     app.video_list_titles = {}
     app.video_list_vars = {}
+    app.video_list_checks = {}
+    app.row_status = {}
+    app.completed_keys = set()
+    app.skipped_keys = set()
+    app.empty_state_label = None
 
     app.dl_cond = threading.Condition()
     app.is_downloading = False
@@ -402,26 +450,33 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.worker_count = 0
     app.max_parallel = int(parallel)
 
-    app.dir_entry = FakeDirEntry(str(save_dir))
-    app.url_entry = FakeTextbox()
-    app.log_area = FakeTextbox()
+    app.url_entry = FakeEntry()
+    app.paste_btn = FakeWidget(state="normal")
+    app.link_feedback_label = FakeWidget(text="")
+    app.link_feedback_label.visible = False
+    app.folder_label = FakeWidget(text="")
     app.quality_var = FakeVar(quality)
+    app.quality_display_var = FakeVar(gui.quality_to_label(quality))
     app.subtitles_var = FakeVar(subtitles)
     app.auto_subtitles_var = FakeVar(auto_subtitles)
     app.embed_subtitles_var = FakeVar(embed_subtitles)
     app.sub_lang_var = FakeVar(sub_lang)
+    app.subtitles_display_var = FakeVar(gui.subtitles_to_label(subtitles, sub_lang))
     app.thumbnail_var = FakeVar(thumbnail)
     app.parallel_var = FakeVar(str(parallel))
+    app.parallel_display_var = FakeVar(str(parallel))
+    app.select_all_var = FakeVar(False)
 
-    app.fetch_btn = FakeWidget(state="normal")
-    app.download_btn = FakeWidget(state="disabled", text="2. Download Selected")
-    app.cancel_btn = FakeWidget(state="disabled")
-    app.video_info_label = FakeWidget(text="")
-    app.video_prog_bar = FakeWidget(value=0)
-    app.playlist_prog_bar = FakeWidget(value=0)
-    app.video_pct_label = FakeWidget(text="0%")
-    app.playlist_pct_label = FakeWidget(text="0%")
+    app.select_all_check = FakeWidget(text="All (0 videos)", state="disabled")
+    app.clear_btn = FakeWidget(state="disabled")
+    app.video_list_frame = FakeScrollableFrame()
+    app.status_label = FakeWidget(text="Ready")
     app.stats_label = FakeWidget(text="")
+    app.playlist_prog_bar = FakeWidget(value=0)
+    app.main_action_btn = FakeWidget(state="disabled", text="Download")
+    app.add_action_btn = FakeWidget(state="disabled", text="")
+    app.add_action_btn.visible = False
+    app.open_folder_btn = FakeWidget(state="normal", text="Open folder")
 
     app.logs = []
     app.status_updates = []
@@ -438,16 +493,16 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
 
     app.log_message = log_message
 
-    def update_video_status(key, status_icon, color=None, extra=""):
-        app.status_updates.append((key, status_icon, color, extra))
+    def update_video_status(key, status, percent=None):
+        app.status_updates.append((key, status, percent))
 
     app.update_video_status = update_video_status
 
     if disable_proxy:
         orig_get_ydl_opts = app.get_ydl_opts
 
-        def get_ydl_opts_no_proxy(q, sdir, idx):
-            opts = orig_get_ydl_opts(q, sdir, idx)
+        def get_ydl_opts_no_proxy(options, sdir, idx):
+            opts = orig_get_ydl_opts(options, sdir, idx)
             opts["proxy"] = ""
             return opts
 

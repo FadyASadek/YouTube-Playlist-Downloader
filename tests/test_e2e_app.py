@@ -1,8 +1,12 @@
 import gc
+import json
 import os
 import threading
 import time
 import tkinter as tk
+from tkinter import font as tkfont
+from types import SimpleNamespace
+import customtkinter as ctk
 import pytest
 
 import youtube_downloader_gui as gui
@@ -11,9 +15,9 @@ from conftest import make_video_item
 
 @pytest.fixture(scope="module")
 def e2e_app(tmp_path_factory):
-    """Create one real withdrawn YouTubeDownloaderApp for E2E tests.
-    Using a single CTk root avoids CustomTkinter multi-root ScalingTracker TclErrors
-    while keeping memory usage low."""
+    """Create one real off-screen YouTubeDownloaderApp for E2E tests.
+    Parking it off-screen keeps it invisible while allowing real Tk layout, scrolling,
+    scaling, and event_generate delivery of virtual events without OS focus."""
     mp = pytest.MonkeyPatch()
     settings_path = tmp_path_factory.mktemp("e2e_settings") / "settings.json"
     mp.setattr(gui, "SETTINGS_FILE", str(settings_path))
@@ -24,11 +28,12 @@ def e2e_app(tmp_path_factory):
         mp.undo()
         pytest.skip(f"Tk display unavailable: {exc}")
 
-    app.withdraw()
+    app.geometry("780x680+30000+30000")
+    app.update()
     orig_get_ydl_opts = app.get_ydl_opts
 
-    def get_ydl_opts_no_proxy(quality, sdir, idx):
-        opts = orig_get_ydl_opts(quality, sdir, idx)
+    def get_ydl_opts_no_proxy(options, sdir, idx):
+        opts = orig_get_ydl_opts(options, sdir, idx)
         opts["proxy"] = ""
         return opts
 
@@ -48,30 +53,35 @@ def e2e_app(tmp_path_factory):
     mp.undo()
 
 
-def _configure_app(app, save_dir):
-    app.cancel_event.clear()
-    app.dir_entry.configure(state="normal")
-    app.dir_entry.delete(0, tk.END)
-    app.dir_entry.insert(0, str(save_dir))
-    app.dir_entry.configure(state="readonly")
-    app.quality_var.set("720p (FFmpeg)")
-    app.parallel_var.set("1")
-    app.subtitles_var.set(False)
+def _reset_app(app, save_dir, parallel="1", quality="720p (FFmpeg)", subtitles=False):
+    if app.download_thread is not None and app.download_thread.is_alive():
+        app.cancel_download()
+        app.download_thread.join(timeout=5.0)
+    app.clear_list()
+    app.save_dir = str(save_dir)
+    app._stored_save_dir = str(save_dir)
+    app._update_folder_label()
+    app.quality_var.set(quality)
+    app.quality_display_var.set(gui.quality_to_label(quality))
+    app.subtitles_var.set(subtitles)
+    app.subtitles_display_var.set(gui.subtitles_to_label(subtitles, app.sub_lang_var.get()))
+    app.parallel_var.set(str(parallel))
+    app.parallel_display_var.set(str(parallel))
     app.thumbnail_var.set(False)
+    app._set_entry_text("")
+    app._set_link_feedback("")
+    app.update()
 
 
-def _run_app_download(app, item, timeout_ms=20000, on_start=None):
-    app.fetched_entries = [item]
-    app.populate_video_list([item])
-    app.update_idletasks()
-
+def _run_until(app, predicate, timeout_ms=15000):
+    """Run app.mainloop() until predicate() is True or timeout_ms expires."""
     timed_out = False
 
-    def poll_done():
-        if not app.is_downloading and app.download_thread is not None and not app.download_thread.is_alive():
-            app.after(60, app.quit)
+    def poll():
+        if predicate():
+            app.after(40, app.quit)
             return
-        app.after(40, poll_done)
+        app.after(30, poll)
 
     def watchdog():
         nonlocal timed_out
@@ -80,11 +90,7 @@ def _run_app_download(app, item, timeout_ms=20000, on_start=None):
         app.quit()
 
     watchdog_id = app.after(timeout_ms, watchdog)
-    app.after(40, poll_done)
-    app.start_download()
-    if on_start is not None:
-        on_start(app)
-
+    app.after(30, poll)
     try:
         app.mainloop()
     finally:
@@ -92,14 +98,27 @@ def _run_app_download(app, item, timeout_ms=20000, on_start=None):
             app.after_cancel(watchdog_id)
         except tk.TclError:
             pass
-        if app.download_thread is not None and app.download_thread.is_alive():
-            app.cancel_download()
-            app.download_thread.join(timeout=5.0)
         try:
             app.update()
         except tk.TclError:
             pass
+    return timed_out
 
+
+def _run_app_download(app, timeout_ms=20000, on_start=None):
+    app.start_download()
+    if on_start is not None:
+        on_start(app)
+
+    timed_out = _run_until(
+        app,
+        lambda: not app.is_downloading and app.download_thread is not None and not app.download_thread.is_alive(),
+        timeout_ms=timeout_ms,
+    )
+    if app.download_thread is not None and app.download_thread.is_alive():
+        app.cancel_download()
+        app.download_thread.join(timeout=5.0)
+    app.update()
     return timed_out
 
 
@@ -110,16 +129,21 @@ def test_e2e_app_download_success(e2e_app, tmp_path, media_server, sample_media,
 
     out_dir = tmp_path / "downloads"
     out_dir.mkdir()
-    _configure_app(e2e_app, out_dir)
+    _reset_app(e2e_app, out_dir)
 
     item = make_video_item(0, 1, media_server.url("/e2e-ok"), title="E2E Clean Video")
-    timed_out = _run_app_download(e2e_app, item)
+    e2e_app.fetched_entries = [item]
+    e2e_app.populate_video_list([item])
+    e2e_app.update()
+
+    timed_out = _run_app_download(e2e_app)
 
     assert timed_out is False
     assert e2e_app.done_count == 1
     assert e2e_app.failed_videos == []
-    assert e2e_app.video_info_label.cget("text") == "Completed!"
-    assert any(kind == "showinfo" and title == "Success" for kind, title, _ in isolated_env.calls)
+    assert e2e_app.status_label.cget("text") == "All downloads finished"
+    assert e2e_app.stats_label.cget("text") == "1 of 1 done"
+    assert not any(kind == "showinfo" for kind, _, _ in isolated_env.calls)
 
     mp4s = [f for f in os.listdir(out_dir) if f.endswith(".mp4")]
     assert len(mp4s) == 1
@@ -133,10 +157,14 @@ def test_e2e_app_flaky_connection_recovers(e2e_app, tmp_path, media_server, samp
 
     out_dir = tmp_path / "downloads"
     out_dir.mkdir()
-    _configure_app(e2e_app, out_dir)
+    _reset_app(e2e_app, out_dir)
 
     item = make_video_item(0, 1, media_server.url("/e2e-flaky"), title="E2E Flaky Video")
-    timed_out = _run_app_download(e2e_app, item)
+    e2e_app.fetched_entries = [item]
+    e2e_app.populate_video_list([item])
+    e2e_app.update()
+
+    timed_out = _run_app_download(e2e_app)
 
     assert timed_out is False
     assert media_server.request_count("/e2e-flaky.mp4") == 3
@@ -148,42 +176,759 @@ def test_e2e_app_flaky_connection_recovers(e2e_app, tmp_path, media_server, samp
     assert (out_dir / mp4s[0]).read_bytes() == payload
 
 
-def test_e2e_app_cancel_during_retry_wait_re_enables_download(
-    e2e_app, tmp_path, media_server, sample_media
+def test_e2e_app_cancel_marks_queued_cancelled_and_second_download_resumes(
+    e2e_app, tmp_path, media_server, sample_media, fast_retries
 ):
     payload = sample_media["mp4_audio_bytes"]
     first_drop_done = threading.Event()
+    fail_first = {"drop": True}
 
     def on_attempt(attempt_num):
-        if attempt_num == 1:
+        if attempt_num == 1 and fail_first["drop"]:
             first_drop_done.set()
 
-    media_server.add_html_video("/e2e-cancel", "E2E Cancel Video", "/e2e-cancel.mp4")
-    media_server.add_flaky_media(
-        "/e2e-cancel.mp4", payload, drop_attempts=50, bytes_before_drop=256, on_attempt=on_attempt
-    )
+    media_server.add_html_video("/e2e-c1", "First Video", "/e2e-c1.mp4")
+    media_server.add_html_video("/e2e-c2", "Second Video", "/e2e-c2.mp4")
+    media_server.add_static("/e2e-c2.mp4", payload, "video/mp4")
+
+    # Serve drops while fail_first['drop'] is True; full payload on resume
+    def serve_c1(req, count):
+        if fail_first["drop"]:
+            on_attempt(count)
+            req.send_response(200)
+            req.send_header("Content-Type", "video/mp4")
+            req.send_header("Content-Length", str(len(payload)))
+            req.send_header("Connection", "close")
+            req.end_headers()
+            try:
+                req.wfile.write(payload[:256])
+                req.wfile.flush()
+            except OSError:
+                pass
+            req.close_connection = True
+            return
+        req.send_response(200)
+        req.send_header("Content-Type", "video/mp4")
+        req.send_header("Content-Length", str(len(payload)))
+        req.send_header("Connection", "close")
+        req.end_headers()
+        req.wfile.write(payload)
+
+    media_server.add_route("/e2e-c1.mp4", serve_c1)
 
     out_dir = tmp_path / "downloads"
     out_dir.mkdir()
-    _configure_app(e2e_app, out_dir)
+    _reset_app(e2e_app, out_dir)
 
-    def trigger_cancel_on_first_drop(live_app):
-        def waiter():
-            if first_drop_done.wait(timeout=10.0):
-                time.sleep(0.05)
-                live_app.after(0, live_app.cancel_download)
-        threading.Thread(target=waiter, daemon=True).start()
+    item1 = make_video_item(0, 1, media_server.url("/e2e-c1"), title="First Video")
+    item2 = make_video_item(1, 2, media_server.url("/e2e-c2"), title="Second Video")
+    e2e_app.fetched_entries = [item1, item2]
+    e2e_app.populate_video_list([item1, item2])
+    e2e_app.update()
 
-    item = make_video_item(0, 1, media_server.url("/e2e-cancel"), title="E2E Cancel Video")
-    start = time.monotonic()
-    timed_out = _run_app_download(e2e_app, item, on_start=trigger_cancel_on_first_drop)
-    elapsed = time.monotonic() - start
+    # Use a real retry wait for the cancel step so cancel interrupts cleanly
+    orig_max_sleep = gui.RETRY_MAX_SLEEP
+    gui.RETRY_MAX_SLEEP = 10
+    try:
+        def trigger_cancel(live_app):
+            def waiter():
+                if first_drop_done.wait(timeout=10.0):
+                    time.sleep(0.05)
+                    live_app.after(0, live_app.cancel_download)
+            threading.Thread(target=waiter, daemon=True).start()
+
+        start = time.monotonic()
+        timed_out = _run_app_download(e2e_app, on_start=trigger_cancel)
+        elapsed = time.monotonic() - start
+    finally:
+        gui.RETRY_MAX_SLEEP = orig_max_sleep
 
     assert timed_out is False
     assert elapsed < 5.0
     assert e2e_app.cancel_event.is_set()
     assert e2e_app.failed_videos == []
-    assert media_server.request_count("/e2e-cancel.mp4") == 1
-    assert e2e_app.video_info_label.cget("text") == "Cancelled"
-    assert e2e_app.download_btn.cget("state") == "normal"
-    assert [f for f in os.listdir(out_dir) if f.endswith((".mp4", ".mkv"))] == []
+    assert e2e_app.list_finished is False
+    assert e2e_app.row_status[1] == "cancelled"
+    assert e2e_app.video_list_status_labels[1].cget("text") == "Cancelled"
+    assert e2e_app.status_label.cget("text") == "Cancelled"
+    assert e2e_app.main_action_btn.cget("state") == "normal"
+    assert e2e_app.main_action_btn.cget("text") == "Download 2 videos"
+
+    # Clicking Download again resumes and finishes both videos
+    fail_first["drop"] = False
+    timed_out2 = _run_app_download(e2e_app)
+    assert timed_out2 is False
+    assert e2e_app.done_count == 2
+    assert e2e_app.list_finished is True
+    assert len([f for f in os.listdir(out_dir) if f.endswith(".mp4")]) == 2
+
+
+def _focus_for_key_event(app, widget):
+    # Tk drops generated key events while another program's window holds the OS focus
+    widget.focus_force()
+    app.update()
+
+
+def test_e2e_paste_flows_dedup_plain_text_and_fresh_list_after_session(
+    e2e_app, tmp_path, media_server, sample_media
+):
+    payload = sample_media["mp4_audio_bytes"]
+    media_server.add_html_video("/p-one", "Paste One", "/p-one.mp4")
+    media_server.add_html_video("/p-two", "Paste Two", "/p-two.mp4")
+    media_server.add_html_video("/p-ctrlv", "Paste CtrlV", "/p-ctrlv.mp4")
+    media_server.add_html_video("/p-three", "Paste Three", "/p-three.mp4")
+    media_server.add_html_video("/p-arabic", "Arabic Paste", "/p-arabic.mp4")
+    for p in ("/p-one.mp4", "/p-two.mp4", "/p-ctrlv.mp4", "/p-three.mp4", "/p-arabic.mp4"):
+        media_server.add_static(p, payload, "video/mp4")
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+    inner = e2e_app.url_entry._entry
+    inner.focus_set()
+    e2e_app.update()
+
+    # Plain text via real <<Paste>> event inserts text normally and loads nothing
+    e2e_app.clipboard_clear()
+    e2e_app.clipboard_append("hello plain text")
+    e2e_app.update()
+    inner.event_generate("<<Paste>>", when="now")
+    e2e_app.update()
+    assert e2e_app.is_loading is False
+    assert e2e_app.fetched_entries == []
+    assert e2e_app.url_entry.get() == "hello plain text"
+
+    # Paste button with plain text shows inline feedback and loads nothing
+    e2e_app.paste_url()
+    e2e_app.update()
+    assert e2e_app.fetched_entries == []
+    assert e2e_app.link_feedback_label.cget("text") != ""
+
+    # 1) Paste button loads link 1 once
+    url1 = media_server.url("/p-one")
+    e2e_app.clipboard_clear()
+    e2e_app.clipboard_append(url1)
+    e2e_app.update()
+    e2e_app.paste_url()
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 1)
+    assert media_server.request_count("/p-one") == 1
+    assert e2e_app.url_entry.get() == ""
+
+    # Duplicate link is ignored
+    e2e_app.paste_url()
+    e2e_app.update()
+    assert e2e_app.is_loading is False
+    assert len(e2e_app.fetched_entries) == 1
+    assert media_server.request_count("/p-one") == 1
+
+    # 2) Real <<Paste>> event adds link 2 to the existing list and loads once
+    url2 = media_server.url("/p-two")
+    e2e_app.clipboard_clear()
+    e2e_app.clipboard_append(url2)
+    e2e_app.update()
+    inner.event_generate("<<Paste>>", when="now")
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 2)
+    assert media_server.request_count("/p-two") == 1
+    assert e2e_app.main_action_btn.cget("text") == "Download 2 videos"
+
+    # 3) Real <Control-KeyPress> keycode=86 (English Ctrl+V) loads link once, never twice
+    url_ctrlv = media_server.url("/p-ctrlv")
+    e2e_app.clipboard_clear()
+    e2e_app.clipboard_append(url_ctrlv)
+    e2e_app.update()
+    _focus_for_key_event(e2e_app, inner)
+    inner.event_generate("<Control-KeyPress>", keycode=86, when="now")
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 3)
+    assert media_server.request_count("/p-ctrlv") == 1
+
+    # 4) Arabic-layout Ctrl+V (keycode=86 with non-'v' keysym): Windows English layout rejects
+    #    event_generate(..., keysym='Arabic_ra') with TclError, so verify binding + handler directly
+    assert inner.bind("<Control-KeyPress>")
+    url_ar = media_server.url("/p-arabic")
+    e2e_app.clipboard_clear()
+    e2e_app.clipboard_append(url_ar)
+    e2e_app.update()
+    assert e2e_app._on_entry_control_key(SimpleNamespace(keycode=86, keysym="Arabic_ra")) == "break"
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 4)
+    assert media_server.request_count("/p-arabic") == 1
+
+    # Download all 4 videos -> session finishes -> list_finished becomes True
+    assert not _run_app_download(e2e_app)
+    assert e2e_app.done_count == 4
+    assert e2e_app.list_finished is True
+
+    # 5) Real <Return> event with one good + one bad link after finished session starts a FRESH list
+    #    and keeps only the failed link in the entry with an inline message
+    url3 = media_server.url("/p-three")
+    bad_url = media_server.url("/no-such-video")
+    e2e_app._set_entry_text(f"{url3} {bad_url}")
+    _focus_for_key_event(e2e_app, inner)
+    e2e_app.update()
+    inner.event_generate("<Return>", when="now")
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 1)
+    assert media_server.request_count("/p-three") == 1
+    assert "Paste Three" in e2e_app.fetched_entries[0]["entry"]["title"]
+    assert e2e_app.url_entry.get() == bad_url
+    assert "could not be loaded" in e2e_app.link_feedback_label.cget("text").lower()
+
+
+def test_e2e_add_while_downloading_and_settings_isolation(
+    e2e_app, tmp_path, media_server, sample_media
+):
+    payload = sample_media["mp4_audio_bytes"]
+    first_in_flight = threading.Event()
+    release_first = threading.Event()
+
+    def serve_slow_first(req, _count):
+        first_in_flight.set()
+        release_first.wait(timeout=10.0)
+        req.send_response(200)
+        req.send_header("Content-Type", "video/mp4")
+        req.send_header("Content-Length", str(len(payload)))
+        req.send_header("Connection", "close")
+        req.end_headers()
+        req.wfile.write(payload)
+
+    media_server.add_html_video("/add-v1", "Slow First", "/add-v1.mp4")
+    media_server.add_html_video("/add-v2", "Queued Second", "/add-v2.mp4")
+    media_server.add_html_video("/add-v3", "Added Mid Run", "/add-v3.mp4")
+    media_server.add_route("/add-v1.mp4", serve_slow_first)
+    media_server.add_static("/add-v2.mp4", payload, "video/mp4")
+    media_server.add_static("/add-v3.mp4", payload, "video/mp4")
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir, parallel="1", quality="720p (FFmpeg)")
+
+    item1 = make_video_item(0, 1, media_server.url("/add-v1"), title="Slow First")
+    item2 = make_video_item(1, 2, media_server.url("/add-v2"), title="Queued Second")
+    e2e_app.fetched_entries = [item1, item2]
+    e2e_app.loaded_urls = {media_server.url("/add-v1"), media_server.url("/add-v2")}
+    e2e_app.populate_video_list([item1, item2])
+    e2e_app.update()
+
+    e2e_app.start_download()
+    assert not _run_until(e2e_app, first_in_flight.is_set)
+
+    # Change quality to Audio Only while item2 is still queued: item2 must stay 720p (.mp4, NOT .mp3)
+    e2e_app._on_quality_selected("Audio (MP3)")
+
+    # Load link 3 while downloading: Cancel stays visible, and "Add 1 video" appears
+    e2e_app.load_links([media_server.url("/add-v3")])
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 3)
+    assert e2e_app.main_action_btn.cget("text") == "Cancel"
+    assert e2e_app.add_action_btn.winfo_manager() != ""
+    assert e2e_app.add_action_btn.cget("text") == "Add 1 video"
+
+    # Click Add -> enqueues item3 with Audio Only snapshot; Add button hides
+    e2e_app.start_download()
+    e2e_app.update()
+    assert e2e_app.add_action_btn.winfo_manager() == ""
+
+    release_first.set()
+    assert not _run_until(
+        e2e_app,
+        lambda: not e2e_app.is_downloading and not e2e_app.download_thread.is_alive(),
+    )
+
+    assert e2e_app.done_count == 3
+    # item1 and item2 stayed video (.mp4), item3 (added after quality change) converted to .mp3
+    top_mp4s = [f for f in os.listdir(out_dir) if f.endswith(".mp4")]
+    assert len(top_mp4s) == 2
+    sub_mp3s = [
+        f
+        for root_dir, _, files in os.walk(out_dir)
+        for f in files
+        if f.endswith(".mp3")
+    ]
+    assert len(sub_mp3s) == 1
+
+
+def test_e2e_stale_load_discarded_after_clear_and_after_cancel(
+    monkeypatch, e2e_app, tmp_path, media_server, sample_media
+):
+    payload = sample_media["mp4_audio_bytes"]
+    page_hit = threading.Event()
+    release_page = threading.Event()
+
+    def serve_slow_page(req, _count):
+        page_hit.set()
+        release_page.wait(timeout=10.0)
+        html = b'<html><head><title>Late Arrival</title></head><body><video src="/late.mp4"></video></body></html>'
+        req.send_response(200)
+        req.send_header("Content-Type", "text/html; charset=utf-8")
+        req.send_header("Content-Length", str(len(html)))
+        req.send_header("Connection", "close")
+        req.end_headers()
+        req.wfile.write(html)
+
+    media_server.add_route("/slow-load-clear", serve_slow_page)
+    media_server.add_route("/slow-load-cancel", serve_slow_page)
+    media_server.add_static("/late.mp4", payload, "video/mp4")
+
+    spawned = []
+    real_thread = threading.Thread
+
+    def tracking_thread(*args, **kwargs):
+        t = real_thread(*args, **kwargs)
+        spawned.append(t)
+        return t
+
+    monkeypatch.setattr(gui.threading, "Thread", tracking_thread)
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    # Case 1: Clear while load is in flight -> wait for fetch thread to end, stale load is discarded
+    e2e_app.load_links([media_server.url("/slow-load-clear")])
+    assert not _run_until(e2e_app, page_hit.is_set)
+    fetch_t1 = spawned[-1]
+    e2e_app.clear_list()
+    release_page.set()
+    fetch_t1.join(timeout=10.0)
+    assert not fetch_t1.is_alive()
+    e2e_app.update()
+    assert e2e_app.fetched_entries == []
+
+    # Case 2: Cancel while load is in flight -> wait for fetch thread to end, stale load is discarded
+    page_hit.clear()
+    release_page.clear()
+    item = make_video_item(0, 1, media_server.url("/late.mp4"), title="Existing")
+    e2e_app.fetched_entries = [item]
+    e2e_app.populate_video_list([item])
+    with e2e_app.dl_cond:
+        e2e_app.is_downloading = True
+    e2e_app.load_links([media_server.url("/slow-load-cancel")])
+    assert not _run_until(e2e_app, page_hit.is_set)
+    fetch_t2 = spawned[-1]
+    e2e_app.cancel_download()
+    with e2e_app.dl_cond:
+        e2e_app.is_downloading = False
+    release_page.set()
+    fetch_t2.join(timeout=10.0)
+    assert not fetch_t2.is_alive()
+    e2e_app.update()
+    assert len(e2e_app.fetched_entries) == 1
+
+
+def test_e2e_300_rows_render_in_batches_and_clear_midway_leaves_empty_list(e2e_app, tmp_path):
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    items = [
+        make_video_item(i, i + 1, f"http://127.0.0.1/v{i}", title=f"Batch Video {i + 1}")
+        for i in range(300)
+    ]
+    e2e_app.fetched_entries = list(items)
+    e2e_app.populate_video_list(items)
+
+    # Only first batch of widgets exists immediately, while all 300 vars/counts are already ready
+    assert gui.ROW_RENDER_BATCH_SIZE <= 5
+    assert len(e2e_app.video_list_rows) == gui.ROW_RENDER_BATCH_SIZE
+    assert len(e2e_app.video_list_vars) == 300
+    assert e2e_app.main_action_btn.cget("text") == "Download 300 videos"
+
+    # Clear mid-way through batch rendering -> remaining batches stop immediately and leave empty list
+    e2e_app.clear_list()
+    assert e2e_app._render_active is False
+    assert len(e2e_app._pending_render_items) == 0
+    assert not _run_until(e2e_app, lambda: not e2e_app._render_active)
+    e2e_app.update()
+
+    assert e2e_app.fetched_entries == []
+    assert e2e_app.video_list_rows == {}
+    assert e2e_app.video_list_vars == {}
+    assert e2e_app.empty_state_label is not None
+    assert e2e_app.main_action_btn.cget("text") == "Download"
+
+
+def test_e2e_append_while_rendering_large_list_draws_every_row_in_order(e2e_app, tmp_path):
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    first = [
+        make_video_item(i, i + 1, f"http://127.0.0.1/la{i}", title=f"First {i + 1}", playlist="Playlist One")
+        for i in range(120)
+    ]
+    second = [
+        make_video_item(
+            120 + i, i + 1, f"http://127.0.0.1/lb{i}", title=f"Second {i + 1}",
+            playlist="Playlist Two", subdir="Playlist Two",
+        )
+        for i in range(5)
+    ]
+
+    e2e_app.fetched_entries = list(first)
+    e2e_app.populate_video_list(first, append=False)
+    # First batch drew while remaining rows of Playlist One are still pending
+    assert len(e2e_app.video_list_rows) < 120
+
+    # Append second list mid-render: none of Playlist One's remaining rows may be dropped
+    e2e_app.fetched_entries.extend(second)
+    e2e_app.populate_video_list(second, append=True)
+
+    assert not _run_until(
+        e2e_app,
+        lambda: not e2e_app._render_active and len(e2e_app.video_list_rows) == 125,
+        timeout_ms=20000,
+    )
+    assert len(e2e_app.video_list_rows) == 125
+    assert list(e2e_app.video_list_rows.keys()) == list(range(125))
+
+    grid_rows = [int(e2e_app.video_list_rows[k].grid_info()["row"]) for k in range(125)]
+    assert grid_rows == sorted(grid_rows)
+    assert len(set(grid_rows)) == 125
+
+    header_texts = [
+        w.cget("text")
+        for w in e2e_app.video_list_frame.winfo_children()
+        if isinstance(w, ctk.CTkLabel)
+    ]
+    assert "Playlist Two" in header_texts
+
+
+def test_e2e_list_scrolls_with_scrollbar_and_mousewheel_over_row(e2e_app, tmp_path):
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    items = [
+        make_video_item(i, i + 1, f"http://127.0.0.1/sc{i}", title=f"Scroll Item {i + 1}")
+        for i in range(40)
+    ]
+    e2e_app.fetched_entries = list(items)
+    e2e_app.populate_video_list(items)
+    assert not _run_until(
+        e2e_app,
+        lambda: not e2e_app._render_active and len(e2e_app.video_list_rows) == 40,
+        timeout_ms=15000,
+    )
+    e2e_app.update_idletasks()
+    e2e_app.update()
+
+    canvas = e2e_app.video_list_frame._parent_canvas
+    scrollregion = canvas.cget("scrollregion")
+    assert scrollregion != ""
+
+    canvas.yview_moveto(1.0)
+    e2e_app.update()
+    top_end, bottom_end = canvas.yview()
+    assert top_end > 0.0
+    assert bottom_end == pytest.approx(1.0)
+
+    # Scrolling via mouse wheel while pointer is over a row moves the canvas
+    canvas.yview_moveto(0.0)
+    e2e_app.update()
+    assert canvas.yview()[0] == pytest.approx(0.0)
+    e2e_app.video_list_labels[0]._label.event_generate("<MouseWheel>", delta=-120)
+    e2e_app.update()
+    assert canvas.yview()[0] > 0.0
+
+
+def test_e2e_paste_after_session_preserves_waiting_rows_both_orders(
+    e2e_app, tmp_path, media_server, sample_media
+):
+    payload = sample_media["mp4_audio_bytes"]
+    v1_started = threading.Event()
+    release_v1 = threading.Event()
+    v4_started = threading.Event()
+    release_v4 = threading.Event()
+    v5_page_hit = threading.Event()
+    release_v5_page = threading.Event()
+
+    def make_gated_media(started_ev, release_ev):
+        def serve(req, _count):
+            started_ev.set()
+            release_ev.wait(timeout=10.0)
+            req.send_response(200)
+            req.send_header("Content-Type", "video/mp4")
+            req.send_header("Content-Length", str(len(payload)))
+            req.send_header("Connection", "close")
+            req.end_headers()
+            req.wfile.write(payload)
+        return serve
+
+    def serve_v5_page(req, _count):
+        v5_page_hit.set()
+        release_v5_page.wait(timeout=10.0)
+        html = b'<html><head><title>Late Waiting</title></head><body><video src="/w5.mp4"></video></body></html>'
+        req.send_response(200)
+        req.send_header("Content-Type", "text/html; charset=utf-8")
+        req.send_header("Content-Length", str(len(html)))
+        req.send_header("Connection", "close")
+        req.end_headers()
+        req.wfile.write(html)
+
+    media_server.add_html_video("/w1", "Order1 First", "/w1.mp4")
+    media_server.add_route("/w1.mp4", make_gated_media(v1_started, release_v1))
+    media_server.add_html_video("/w2", "Order1 MidLoad", "/w2.mp4")
+    media_server.add_static("/w2.mp4", payload, "video/mp4")
+    media_server.add_html_video("/w3", "Order1 NextPaste", "/w3.mp4")
+    media_server.add_static("/w3.mp4", payload, "video/mp4")
+
+    media_server.add_html_video("/w4", "Order2 First", "/w4.mp4")
+    media_server.add_route("/w4.mp4", make_gated_media(v4_started, release_v4))
+    media_server.add_route("/w5", serve_v5_page)
+    media_server.add_static("/w5.mp4", payload, "video/mp4")
+    media_server.add_html_video("/w6", "Order2 NextPaste", "/w6.mp4")
+    media_server.add_static("/w6.mp4", payload, "video/mp4")
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    # Order 1: load completes BEFORE the session ends (row stays waiting & ticked, never added)
+    e2e_app.load_links([media_server.url("/w1")])
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 1)
+    e2e_app.start_download()
+    assert not _run_until(e2e_app, v1_started.is_set)
+
+    e2e_app.load_links([media_server.url("/w2")])
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 2)
+    release_v1.set()
+    assert not _run_until(
+        e2e_app, lambda: not e2e_app.is_downloading and not e2e_app.download_thread.is_alive()
+    )
+    assert e2e_app.list_finished is True
+    assert e2e_app.row_status[1] == "waiting"
+
+    e2e_app.load_links([media_server.url("/w3")])
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 3)
+    titles1 = [it["entry"]["title"] for it in e2e_app.fetched_entries]
+    assert any("Order1 MidLoad" in t for t in titles1)
+    assert any("Order1 NextPaste" in t for t in titles1)
+
+    # Order 2: load starts during session and completes AFTER the session ends
+    _reset_app(e2e_app, out_dir)
+    e2e_app.load_links([media_server.url("/w4")])
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 1)
+    e2e_app.start_download()
+    assert not _run_until(e2e_app, v4_started.is_set)
+
+    e2e_app.load_links([media_server.url("/w5")])
+    assert not _run_until(e2e_app, v5_page_hit.is_set)
+
+    release_v4.set()
+    assert not _run_until(
+        e2e_app, lambda: not e2e_app.is_downloading and not e2e_app.download_thread.is_alive()
+    )
+    assert e2e_app.list_finished is True
+
+    release_v5_page.set()
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 2)
+    assert e2e_app.row_status[1] == "waiting"
+
+    e2e_app.load_links([media_server.url("/w6")])
+    assert not _run_until(e2e_app, lambda: not e2e_app.is_loading and len(e2e_app.fetched_entries) == 3)
+    titles2 = [it["entry"]["title"] for it in e2e_app.fetched_entries]
+    assert any("Late Waiting" in t for t in titles2)
+    assert any("Order2 NextPaste" in t for t in titles2)
+
+
+def test_e2e_option_menus_row_progress_bar_and_late_skipped_checkbox(e2e_app, tmp_path):
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    # Exercise CTkOptionMenu's own command callback path for Quality and Subtitles
+    e2e_app.quality_menu._dropdown_callback("1080p")
+    e2e_app.subtitles_menu._dropdown_callback("Arabic")
+    e2e_app.update()
+    assert e2e_app.quality_var.get() == "1080p (FFmpeg)"
+    assert e2e_app.subtitles_var.get() is True
+    assert e2e_app.sub_lang_var.get() == "Arabic Only"
+    with open(gui.SETTINGS_FILE, "r", encoding="utf-8") as f:
+        saved = json.load(f)
+    assert saved["quality"] == "1080p (FFmpeg)"
+    assert saved["subtitles"] is True
+    assert saved["sub_lang"] == "Arabic Only"
+
+    # Populate 10 rows so rows 5..9 are still pending when row 8 is marked skipped
+    items = [make_video_item(i, i + 1, f"http://127.0.0.1/m{i}", title=f"Item {i + 1}") for i in range(10)]
+    e2e_app.fetched_entries = list(items)
+    e2e_app.populate_video_list(items)
+    assert 0 in e2e_app.video_list_checks
+    assert 8 not in e2e_app.video_list_checks
+
+    e2e_app.update_video_status(0, "skipped")
+    e2e_app.update_video_status(8, "skipped")
+    assert not _run_until(
+        e2e_app,
+        lambda: not e2e_app._render_active and len(e2e_app.video_list_rows) == 10,
+        timeout_ms=10000,
+    )
+    e2e_app.update()
+    assert e2e_app.video_list_checks[0].cget("state") == "disabled"
+    assert e2e_app.video_list_checks[8].cget("state") == "disabled"
+    assert e2e_app.video_list_vars[0].get() is False
+    assert e2e_app.video_list_vars[8].get() is False
+
+    # Row progress bar is created on 'downloading' and removed on done/failed/skipped/cancelled/waiting
+    for end_status in ("done", "failed", "skipped", "cancelled", "waiting"):
+        e2e_app.update_video_status(1, "downloading", percent=0.45)
+        e2e_app.update()
+        assert 1 in e2e_app.video_list_prog_bars
+        e2e_app.update_video_status(1, end_status)
+        e2e_app.update()
+        assert 1 not in e2e_app.video_list_prog_bars
+
+
+def test_e2e_150_percent_scaling_truncates_titles_and_folder_to_fit(e2e_app, tmp_path):
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    try:
+        ctk.set_widget_scaling(1.5)
+        ctk.set_window_scaling(1.5)
+        e2e_app._set_scaled_min_max()
+        e2e_app.update_idletasks()
+        e2e_app.update()
+
+        # Verify initial geometry calculation fits a 1680x1050 screen at 150% scaling with Download visible
+        win_scale = e2e_app._get_scaling("window")
+        assert win_scale == pytest.approx(1.5)
+        init_w, init_h, _, init_y = gui.compute_initial_geometry((0, 0, 1680, 1050), scaling=win_scale)
+        e2e_app.geometry(f"{init_w}x{init_h}+30000+30000")
+        e2e_app.update_idletasks()
+        e2e_app.update()
+        frame_h = int(round(gui.WINDOW_CHROME_HEIGHT * win_scale))
+        btn = e2e_app.main_action_btn
+        btn_bottom = (btn.winfo_rooty() - e2e_app.winfo_rooty()) + btn.winfo_height()
+        assert init_y >= 0
+        assert e2e_app.winfo_height() + frame_h <= 1050
+        assert btn_bottom <= e2e_app.winfo_height()
+
+        # Verify 640x520 minimum size at 150% scaling truncates English & Arabic titles to fit
+        e2e_app.geometry("640x520+30000+30000")
+        e2e_app.update_idletasks()
+        e2e_app.update()
+        assert e2e_app.winfo_width() == int(round(640 * win_scale))
+
+        en_item = make_video_item(
+            0, 1, "http://127.0.0.1/en",
+            title="System Design #01 - What Is Distributed System Architecture and Scalability Fundamentals in Modern Cloud Systems",
+        )
+        ar_item = make_video_item(
+            1, 2, "http://127.0.0.1/ar",
+            title="شرح تصميم الأنظمة الموزعة وقواعد البيانات العلائقية وغير العلائقية بالتفصيل الكامل للمبتدئين والمحترفين",
+        )
+        e2e_app.fetched_entries = [en_item, ar_item]
+        e2e_app.populate_video_list([en_item, ar_item])
+        e2e_app.update_idletasks()
+        e2e_app.update()
+        e2e_app._refresh_row_titles()
+        e2e_app.update()
+
+        scale = e2e_app._get_scaling("widget")
+        assert scale == pytest.approx(1.5)
+        scaled_font = tkfont.Font(family="Segoe UI", size=round(-13 * scale))
+
+        en_lbl = e2e_app.video_list_labels[0]
+        ar_lbl = e2e_app.video_list_labels[1]
+        en_text = en_lbl.cget("text")
+        ar_text = ar_lbl.cget("text")
+
+        assert en_text.endswith("...")
+        assert ar_text.endswith("...\u200f")
+        assert scaled_font.measure(en_text) <= en_lbl.winfo_width()
+        assert scaled_font.measure(ar_text) <= ar_lbl.winfo_width()
+        assert e2e_app._available_folder_chars() <= 60
+    finally:
+        ctk.set_widget_scaling(1.0)
+        ctk.set_window_scaling(1.0)
+        e2e_app._set_scaled_min_max()
+        e2e_app.geometry("780x680+30000+30000")
+        e2e_app.update()
+
+
+def test_e2e_settings_window_reuses_toplevel_and_trims_log_to_1000_lines(e2e_app):
+    e2e_app.log_buffer.clear()
+    e2e_app.log_message("before-open")
+    e2e_app.update()
+
+    e2e_app.open_settings()
+    e2e_app.settings_window.geometry("+30000+30000")
+    e2e_app.update()
+    first_window = e2e_app.settings_window
+    assert first_window is not None
+    assert "before-open" in e2e_app.settings_log_box.get("1.0", "end")
+
+    e2e_app.log_message("while-open")
+    e2e_app.update()
+    assert "while-open" in e2e_app.settings_log_box.get("1.0", "end")
+
+    e2e_app.close_settings()
+    e2e_app.update()
+    assert first_window.winfo_exists()
+    assert first_window.state() == "withdrawn"
+
+    for i in range(1050):
+        e2e_app.log_message(f"closed-{i}")
+    e2e_app.update()
+
+    e2e_app.open_settings()
+    e2e_app.update()
+    assert e2e_app.settings_window is first_window
+
+    e2e_app.log_message("after-reopen")
+    e2e_app.update()
+    box_lines = [line for line in e2e_app.settings_log_box.get("1.0", "end").splitlines() if line]
+    assert len(box_lines) == gui.LOG_MAX_LINES == 1000
+    assert box_lines[-1] == "after-reopen"
+    assert "before-open" not in box_lines
+    assert "closed-51" in box_lines
+
+    e2e_app.close_settings()
+    e2e_app.update()
+
+
+def test_e2e_retry_does_not_redownload_finished_videos(
+    e2e_app, tmp_path, media_server, sample_media, isolated_env, fast_retries
+):
+    payload = sample_media["mp4_audio_bytes"]
+    media_server.add_html_video("/retry-ok", "Retry Ok", "/retry-ok.mp4")
+    media_server.add_static("/retry-ok.mp4", payload, "video/mp4")
+
+    media_server.add_html_video("/retry-flaky", "Retry Flaky", "/retry-flaky.mp4")
+    media_server.add_status_sequence("/retry-flaky.mp4", [404, 200], payload=payload)
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    item_ok = make_video_item(0, 1, media_server.url("/retry-ok"), title="Retry Ok")
+    item_fail = make_video_item(1, 2, media_server.url("/retry-flaky"), title="Retry Flaky")
+    e2e_app.fetched_entries = [item_ok, item_fail]
+    e2e_app.populate_video_list([item_ok, item_fail])
+    e2e_app.update()
+
+    isolated_env.askyesno_return = False
+    assert not _run_app_download(e2e_app)
+
+    assert media_server.request_count("/retry-ok.mp4") == 1
+    assert media_server.request_count("/retry-flaky.mp4") == 1
+    assert e2e_app.done_count == 1
+    assert len(e2e_app.failed_videos) == 1
+    assert any(kind == "askyesno" and title == "Retry Failed" for kind, title, _ in isolated_env.calls)
+    assert e2e_app.video_list_vars[0].get() is False
+    assert e2e_app.video_list_checks[0].cget("state") == "disabled"
+    assert e2e_app.video_list_vars[1].get() is True
+    assert e2e_app.main_action_btn.cget("text") == "Download 1 video"
+
+    # Clicking Select All must keep finished row 0 unchecked
+    e2e_app.select_all_var.set(True)
+    e2e_app.toggle_select_all()
+    e2e_app.update()
+    assert e2e_app.video_list_vars[0].get() is False
+
+    # Retry downloads only item 1; item 0 receives zero additional media requests
+    assert not _run_app_download(e2e_app)
+    assert media_server.request_count("/retry-ok.mp4") == 1
+    assert media_server.request_count("/retry-flaky.mp4") == 2
+    assert e2e_app.done_count == 1
+    assert e2e_app.failed_videos == []
+    assert len([f for f in os.listdir(out_dir) if f.endswith(".mp4")]) == 2

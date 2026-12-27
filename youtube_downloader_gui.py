@@ -8,8 +8,11 @@ import re
 import urllib.request
 import urllib.parse
 import subprocess
+import tempfile
 import time
+import unicodedata
 from collections import deque
+from dataclasses import dataclass
 import tkinter as tk
 from tkinter import messagebox, filedialog
 import customtkinter as ctk
@@ -74,6 +77,260 @@ FRAGMENT_RETRIES = 10
 SOCKET_TIMEOUT = 30
 RETRY_MAX_SLEEP = 10
 FORBIDDEN_EXTRA_RETRIES = 2
+LOG_MAX_LINES = 1000
+ROW_RENDER_BATCH_SIZE = 5
+ROW_HEIGHT = 38
+
+WINDOW_DEFAULT_WIDTH = 780
+WINDOW_DEFAULT_HEIGHT = 680
+WINDOW_MIN_WIDTH = 640
+WINDOW_MIN_HEIGHT = 520
+WINDOW_CHROME_WIDTH = 16
+WINDOW_CHROME_HEIGHT = 48
+
+COLOR_BG = "#1a1b1e"
+COLOR_SURFACE = "#23252a"
+COLOR_BORDER = "#2e3138"
+COLOR_CONTROL = "#2c2f36"
+COLOR_CONTROL_HOVER = "#383c45"
+COLOR_ACCENT = "#2b7de9"
+COLOR_ACCENT_HOVER = "#1f66c4"
+COLOR_DANGER = "#c94a4a"
+COLOR_DANGER_HOVER = "#a83838"
+COLOR_TEXT = "#f0f2f5"
+COLOR_MUTED = "#a8aeb8"
+COLOR_ERROR = "#f0716e"
+UI_FONT_FAMILY = "Segoe UI" if sys.platform == "win32" else None
+
+SCHEMELESS_LINK_RE = re.compile(
+    r'^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)/\S+$',
+    re.IGNORECASE,
+)
+
+def normalize_link(token):
+    token = token.strip().strip('<>')
+    if not token:
+        return None
+    if re.match(r'^https?://', token, re.IGNORECASE):
+        parsed = urllib.parse.urlparse(token)
+        if parsed.scheme.lower() in ('http', 'https') and parsed.netloc:
+            return token
+        return None
+    if SCHEMELESS_LINK_RE.match(token):
+        return 'https://' + token
+    return None
+
+def parse_links(raw_text):
+    """Extract and deduplicate valid HTTP(S) and schemeless YouTube links separated by whitespace."""
+    if not raw_text:
+        return []
+    links = []
+    seen = set()
+    for token in str(raw_text).split():
+        url = normalize_link(token)
+        if url and url not in seen:
+            seen.add(url)
+            links.append(url)
+    return links
+
+def shorten_path(path, max_len=66):
+    if not path or len(path) <= max_len:
+        return path or ""
+    sep = "\\" if "\\" in path else "/"
+    parts = path.split(sep)
+    if len(parts) >= 3:
+        head_parts = [parts[0]]
+        if parts[0].endswith(":") or parts[0] == "":
+            head_parts.append(parts[1])
+        if any(head_parts):
+            head = sep.join(head_parts)
+            tail_parts = [parts[-1]]
+            for part in reversed(parts[len(head_parts):-1]):
+                candidate = f"{head}{sep}...{sep}{sep.join([part] + tail_parts)}"
+                if len(candidate) <= max_len:
+                    tail_parts.insert(0, part)
+                else:
+                    break
+            candidate = f"{head}{sep}...{sep}{sep.join(tail_parts)}"
+            if len(candidate) <= max_len:
+                return candidate
+    head_len = max(10, (max_len - 3) // 2)
+    tail_len = max(10, max_len - 3 - head_len)
+    return f"{path[:head_len]}...{path[-tail_len:]}"
+
+def _ends_with_rtl(text):
+    for ch in reversed(text):
+        direction = unicodedata.bidirectional(ch)
+        if direction in ('R', 'AL'):
+            return True
+        if direction == 'L':
+            return False
+    return False
+
+def truncate_text_to_width(text, measure_fn, max_width):
+    if not text or max_width <= 0:
+        return ""
+    if measure_fn(text) <= max_width:
+        return text
+    ellipsis = "..."
+    ellipsis_w = measure_fn(ellipsis)
+    if max_width <= ellipsis_w:
+        return ellipsis
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if measure_fn(text[:mid]) + ellipsis_w <= max_width:
+            lo = mid
+        else:
+            hi = mid - 1
+    prefix = text[:lo].rstrip()
+    # Trailing RLM keeps the ellipsis at the truncated end of RTL titles instead of jumping to the start
+    suffix = ellipsis + "\u200f" if _ends_with_rtl(prefix) else ellipsis
+    return prefix + suffix
+
+def compute_initial_geometry(work_area, scaling=1.0):
+    """Return unscaled (width, height) and physical (x, y) fitting within work_area at scaling."""
+    work_left, work_top, work_width, work_height = work_area
+    scale = scaling if scaling and scaling > 0 else 1.0
+    frame_w = int(round(WINDOW_CHROME_WIDTH * scale))
+    frame_h = int(round(WINDOW_CHROME_HEIGHT * scale))
+
+    max_unscaled_w = int((work_width - frame_w) // scale)
+    max_unscaled_h = int((work_height - frame_h) // scale)
+
+    width = max(WINDOW_MIN_WIDTH, min(WINDOW_DEFAULT_WIDTH, max_unscaled_w))
+    height = max(WINDOW_MIN_HEIGHT, min(WINDOW_DEFAULT_HEIGHT, max_unscaled_h))
+
+    phys_w = int(round(width * scale)) + frame_w
+    phys_h = int(round(height * scale)) + frame_h
+
+    x = work_left + max(0, (work_width - phys_w) // 2)
+    y = work_top + max(0, (work_height - phys_h) // 2)
+    return width, height, x, y
+
+def _get_work_area(window):
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                return rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top
+        except OSError:
+            pass
+    return 0, 0, window.winfo_screenwidth(), max(1, window.winfo_screenheight() - WINDOW_CHROME_HEIGHT)
+
+def _video_count_phrase(verb, count):
+    if count <= 0:
+        return verb
+    noun = "video" if count == 1 else "videos"
+    return f"{verb} {count} {noun}"
+
+@dataclass(frozen=True)
+class ActionButtonState:
+    main_text: str
+    main_enabled: bool
+    main_action: str
+    main_danger: bool
+    show_add: bool
+    add_text: str
+
+def compute_action_buttons(loading, downloading, cancelling, selected_count, unqueued_selected_count):
+    """Pure button-state table with priority: cancelling > downloading > loading > idle."""
+    if cancelling:
+        return ActionButtonState("Cancelling...", False, 'none', False, False, "")
+    if downloading:
+        show_add = unqueued_selected_count > 0
+        add_text = _video_count_phrase("Add", unqueued_selected_count) if show_add else ""
+        return ActionButtonState("Cancel", True, 'cancel', True, show_add, add_text)
+    if loading:
+        return ActionButtonState("Loading...", False, 'none', False, False, "")
+    return ActionButtonState(
+        _video_count_phrase("Download", selected_count),
+        selected_count > 0,
+        'download',
+        False,
+        False,
+        "",
+    )
+
+DEFAULT_QUALITY = "720p (FFmpeg)"
+DEFAULT_SUB_LANG = "Arabic + English"
+DEFAULT_PARALLEL = "3"
+VALID_PARALLEL_VALUES = ("1", "2", "3", "4", "5")
+
+QUALITY_OPTIONS = (
+    ("1080p", "1080p (FFmpeg)"),
+    ("720p", "720p (FFmpeg)"),
+    ("480p", "480p (FFmpeg)"),
+    ("Audio (MP3)", "Audio Only (MP3)"),
+)
+_QUALITY_LABEL_TO_INTERNAL = dict(QUALITY_OPTIONS)
+_QUALITY_INTERNAL_TO_LABEL = {internal: label for label, internal in QUALITY_OPTIONS}
+_QUALITY_LEGACY_MAP = {
+    "1080p (Requires FFmpeg)": "1080p (FFmpeg)",
+    "1080p": "1080p (FFmpeg)",
+    "720p": "720p (FFmpeg)",
+    "480p": "480p (FFmpeg)",
+    "Audio (MP3)": "Audio Only (MP3)",
+}
+
+SUBTITLE_OPTIONS = (
+    ("Off", (False, None)),
+    ("Arabic", (True, "Arabic Only")),
+    ("English", (True, "English Only")),
+    ("Arabic + English", (True, "Arabic + English")),
+    ("All languages", (True, "All Languages")),
+)
+_SUBTITLE_LABEL_TO_STATE = dict(SUBTITLE_OPTIONS)
+_SUB_LANG_INTERNAL_TO_LABEL = {
+    internal_lang: label
+    for label, (enabled, internal_lang) in SUBTITLE_OPTIONS
+    if enabled and internal_lang is not None
+}
+_SUB_LANG_LOWER_MAP = {internal.lower(): internal for internal in _SUB_LANG_INTERNAL_TO_LABEL}
+
+def default_downloads_dir():
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+def _coerce_bool(value, default):
+    return value if isinstance(value, bool) else default
+
+def normalize_quality(value):
+    if not isinstance(value, str):
+        return DEFAULT_QUALITY
+    if value in _QUALITY_INTERNAL_TO_LABEL:
+        return value
+    return _QUALITY_LEGACY_MAP.get(value, DEFAULT_QUALITY)
+
+def quality_to_label(internal):
+    return _QUALITY_INTERNAL_TO_LABEL.get(normalize_quality(internal), "720p")
+
+def label_to_quality(label):
+    if not isinstance(label, str):
+        return DEFAULT_QUALITY
+    return _QUALITY_LABEL_TO_INTERNAL.get(label, DEFAULT_QUALITY)
+
+def normalize_sub_lang(value):
+    if not isinstance(value, str):
+        return DEFAULT_SUB_LANG
+    return _SUB_LANG_LOWER_MAP.get(value.strip().lower(), DEFAULT_SUB_LANG)
+
+def subtitles_to_label(enabled, sub_lang):
+    if not enabled:
+        return "Off"
+    return _SUB_LANG_INTERNAL_TO_LABEL.get(normalize_sub_lang(sub_lang), "Arabic + English")
+
+def label_to_subtitles(label, current_sub_lang=DEFAULT_SUB_LANG):
+    fallback_lang = normalize_sub_lang(current_sub_lang)
+    if not isinstance(label, str) or label not in _SUBTITLE_LABEL_TO_STATE:
+        return False, fallback_lang
+    enabled, lang = _SUBTITLE_LABEL_TO_STATE[label]
+    return enabled, (lang if lang is not None else fallback_lang)
+
+def normalize_parallel(value):
+    text = str(value) if isinstance(value, (int, str)) and not isinstance(value, bool) else ""
+    return text if text in VALID_PARALLEL_VALUES else DEFAULT_PARALLEL
 
 ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 ERROR_PREFIX_RE = re.compile(r'^ERROR:\s*', re.IGNORECASE)
@@ -348,27 +605,106 @@ def embed_subtitles_to_video(video_file, subtitle_tracks):
 class CancelDownloadException(yt_dlp.utils.DownloadCancelled):
     pass
 
+@dataclass(frozen=True)
+class DownloadOptions:
+    quality: str = "720p (FFmpeg)"
+    subtitles: bool = False
+    auto_subtitles: bool = True
+    embed_subtitles: bool = True
+    sub_lang: str = "Arabic + English"
+    thumbnails: bool = False
+
+VIDEO_STATUS_STYLES = {
+    'waiting': ("Waiting", "#a0a6b0"),
+    'downloading': ("Downloading", "#64b5f6"),
+    'processing': ("Processing", "#d0d4dc"),
+    'translating': ("Translating", "#d0d4dc"),
+    'embedding': ("Embedding", "#d0d4dc"),
+    'done': ("Done", "#4cd98b"),
+    'failed': ("Failed", "#f0716e"),
+    'skipped': ("Skipped", "#a0a6b0"),
+    'cancelled': ("Cancelled", "#e0b050"),
+}
+
+def format_video_status(status, percent=None):
+    label, color = VIDEO_STATUS_STYLES[status]
+    if status == 'downloading' and percent is not None:
+        clamped = max(0, min(100, int(round(percent * 100))))
+        return f"{clamped}%", color
+    return label, color
+
+def format_speed(speed):
+    if not speed:
+        return ""
+    if speed < 1024:
+        return f"{speed:.0f} B/s"
+    if speed < 1024 ** 2:
+        return f"{speed / 1024:.1f} KB/s"
+    return f"{speed / (1024 ** 2):.1f} MB/s"
+
+def format_footer_stats(done, total, failed=0, skipped=0, speed=0, downloading=False):
+    parts = [f"{done} of {total} done"]
+    if failed > 0:
+        parts.append(f"{failed} failed")
+    if skipped > 0:
+        parts.append(f"{skipped} skipped")
+    if downloading and speed > 0:
+        parts.append(format_speed(speed))
+    return " · ".join(parts)
+
 class YouTubeDownloaderApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("YouTube Playlist Dashboard")
-        self.geometry("1000x750")
-        self.minsize(900, 650)
-        
-        # Grid Configuration
-        self.grid_columnconfigure(1, weight=1)
+        self.title("YouTube Downloader")
+        self.minsize(WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT)
+        init_w, init_h, init_x, init_y = compute_initial_geometry(
+            _get_work_area(self), self._get_scaling('window')
+        )
+        self.geometry(f"{init_w}x{init_h}+{init_x}+{init_y}")
+        self.configure(fg_color=COLOR_BG)
+        self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(0, weight=1)
-        
+
         # State variables
         self.cancel_event = threading.Event()
         self.download_thread = None
+        self.save_dir = default_downloads_dir()
+        self._stored_save_dir = None
+        self.log_buffer = deque(maxlen=LOG_MAX_LINES)
+        self.settings_window = None
+        self._settings_open = False
+        self.settings_log_box = None
+        self._settings_log_lines = 0
+
         self.fetched_entries = []
-        self.total_videos = 0
-        self.playlist_estimated_size = "Unknown"
+        self.loaded_urls = set()
+        self.list_finished = False
+        self.is_loading = False
+        self._load_token = 0
+        self._render_token = 0
+        self._pending_render_items = deque()
+        self._render_show_headers = False
+        self._render_active = False
+        self._render_after_id = None
+        self._resize_after_id = None
+        self._last_list_width = 0
+        self._row_font = None
+        self._status_font = None
+        self._header_font = None
+        self._pending_quality_error = None
+
+        self.video_list_rows = {}
         self.video_list_labels = {}
+        self.video_list_status_labels = {}
+        self.video_list_prog_bars = {}
         self.video_list_titles = {}
         self.video_list_vars = {}
+        self.video_list_checks = {}
+        self.row_status = {}
+        self.completed_keys = set()
+        self.skipped_keys = set()
+        self.empty_state_label = None
 
         # Parallel download queue (shared with worker threads, guarded by dl_cond)
         self.dl_cond = threading.Condition()
@@ -386,222 +722,594 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.worker_count = 0
         self.max_parallel = 3
 
-        # Build UI
         self.setup_ui()
         self.create_context_menu()
-        
-        # Load Settings
         self.load_settings()
+        self.update_action_buttons()
 
     def setup_ui(self):
-        # --- Sidebar Frame (Left) ---
-        self.sidebar_frame = ctk.CTkFrame(self, width=280, corner_radius=0)
-        self.sidebar_frame.grid(row=0, column=0, sticky="nsew")
-        self.sidebar_frame.grid_columnconfigure(0, weight=1)
-        
-        # 1. Header
-        header_lbl = ctk.CTkLabel(self.sidebar_frame, text="YT Downloader", font=ctk.CTkFont(size=24, weight="bold"))
-        header_lbl.grid(row=0, column=0, padx=20, pady=(30, 20))
-
-        # 2. URL Input
-        ctk.CTkLabel(self.sidebar_frame, text="Playlist URLs (one per line):").grid(row=1, column=0, sticky="w", padx=20)
-        self.url_entry = ctk.CTkTextbox(self.sidebar_frame, height=70, wrap="none")
-        self.url_entry.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 5))
-        
-        self.paste_btn = ctk.CTkButton(self.sidebar_frame, text="Paste URL", command=self.paste_url)
-        self.paste_btn.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 20))
-
-        # 3. Directory
-        ctk.CTkLabel(self.sidebar_frame, text="Save Directory:").grid(row=4, column=0, sticky="w", padx=20)
-        self.dir_entry = ctk.CTkEntry(self.sidebar_frame, state="readonly")
-        self.dir_entry.grid(row=5, column=0, sticky="ew", padx=20, pady=(0, 5))
-        
-        self.browse_btn = ctk.CTkButton(self.sidebar_frame, text="Browse Folder", command=self.browse_directory)
-        self.browse_btn.grid(row=6, column=0, sticky="ew", padx=20, pady=(0, 20))
-
-        # 4. Settings
-        ctk.CTkLabel(self.sidebar_frame, text="Settings", font=ctk.CTkFont(weight="bold")).grid(row=7, column=0, sticky="w", padx=20, pady=(10, 5))
-        
-        self.quality_var = ctk.StringVar(value="720p")
-        self.quality_menu = ctk.CTkOptionMenu(self.sidebar_frame, variable=self.quality_var, 
-                                              values=["1080p (FFmpeg)", "720p (FFmpeg)", "480p (FFmpeg)", "Audio Only (MP3)"],
-                                              command=lambda _: self.save_settings())
-        self.quality_menu.grid(row=8, column=0, sticky="ew", padx=20, pady=(0, 10))
-        
+        # Internal variables keep settings.json schema stable; OptionMenus bind only to display vars
+        self.quality_var = ctk.StringVar(value=DEFAULT_QUALITY)
+        self.quality_display_var = ctk.StringVar(value=quality_to_label(DEFAULT_QUALITY))
         self.subtitles_var = ctk.BooleanVar(value=False)
-        self.subs_check = ctk.CTkCheckBox(self.sidebar_frame, text="Download Subtitles (CC)", variable=self.subtitles_var, command=self.on_subs_toggle)
-        self.subs_check.grid(row=9, column=0, sticky="w", padx=20, pady=(5, 2))
-        
+        self.sub_lang_var = ctk.StringVar(value=DEFAULT_SUB_LANG)
+        self.subtitles_display_var = ctk.StringVar(value=subtitles_to_label(False, DEFAULT_SUB_LANG))
         self.auto_subtitles_var = ctk.BooleanVar(value=True)
-        self.auto_subs_check = ctk.CTkCheckBox(self.sidebar_frame, text="↳ Auto CC (تلقائي)", variable=self.auto_subtitles_var, 
-                                               font=ctk.CTkFont(size=12), text_color="gray80",
-                                               command=self.save_settings)
-        self.auto_subs_check.grid(row=10, column=0, sticky="w", padx=(35, 20), pady=2)
-        
         self.embed_subtitles_var = ctk.BooleanVar(value=True)
-        self.embed_subs_check = ctk.CTkCheckBox(self.sidebar_frame, text="↳ Embed CC in Video (دمج)", variable=self.embed_subtitles_var, 
-                                                font=ctk.CTkFont(size=12), text_color="gray80",
-                                                command=self.save_settings)
-        self.embed_subs_check.grid(row=11, column=0, sticky="w", padx=(35, 20), pady=2)
-
-        self.sub_lang_var = ctk.StringVar(value="Arabic + English")
-        self.sub_lang_menu = ctk.CTkOptionMenu(self.sidebar_frame, variable=self.sub_lang_var,
-                                               values=["Arabic + English", "Arabic Only", "English Only", "All Languages"],
-                                               height=26, font=ctk.CTkFont(size=12),
-                                               command=lambda _: self.save_settings())
-        self.sub_lang_menu.grid(row=12, column=0, sticky="ew", padx=(35, 20), pady=(2, 8))
-        
         self.thumbnail_var = ctk.BooleanVar(value=False)
-        self.thumb_check = ctk.CTkCheckBox(self.sidebar_frame, text="Embed Thumbnail", variable=self.thumbnail_var, command=self.save_settings)
-        self.thumb_check.grid(row=13, column=0, sticky="w", padx=20, pady=(5, 10))
+        self.parallel_var = ctk.StringVar(value=DEFAULT_PARALLEL)
+        self.parallel_display_var = ctk.StringVar(value=DEFAULT_PARALLEL)
+        self.select_all_var = ctk.BooleanVar(value=False)
 
-        parallel_frame = ctk.CTkFrame(self.sidebar_frame, fg_color="transparent")
-        parallel_frame.grid(row=14, column=0, sticky="ew", padx=20, pady=(0, 15))
-        ctk.CTkLabel(parallel_frame, text="Parallel downloads:").pack(side="left")
-        self.parallel_var = ctk.StringVar(value="3")
-        self.parallel_menu = ctk.CTkOptionMenu(parallel_frame, variable=self.parallel_var, values=["1", "2", "3", "4", "5"],
-                                               width=60, command=lambda _: self.save_settings())
-        self.parallel_menu.pack(side="right")
+        self._row_font = self._ui_font(13)
+        self._status_font = self._ui_font(12)
+        self._header_font = self._ui_font(12, weight="bold")
+        font_body = self._row_font
+        font_small = self._status_font
+        font_bold = self._ui_font(13, weight="bold")
+        font_btn = font_bold
 
-        self.sidebar_frame.grid_rowconfigure(15, weight=1) # Spacer
-        
-        # 5. Open Folder Button
-        self.open_folder_btn = ctk.CTkButton(self.sidebar_frame, text="📂 Open Folder", command=self.open_folder, fg_color="#2fa572", hover_color="#23855a")
-        self.open_folder_btn.grid(row=16, column=0, sticky="ew", padx=20, pady=(0, 20))
+        root = ctk.CTkFrame(self, fg_color="transparent")
+        root.grid(row=0, column=0, sticky="nsew", padx=20, pady=16)
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(4, weight=1)
 
-        # --- Main Workspace Frame (Right) ---
-        self.main_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self.main_frame.grid(row=0, column=1, sticky="nsew", padx=20, pady=20)
-        self.main_frame.grid_rowconfigure(2, weight=1) # Expand video list
-        self.main_frame.grid_columnconfigure(0, weight=1)
+        # 1. Link row
+        link_row = ctk.CTkFrame(root, fg_color="transparent")
+        link_row.grid(row=0, column=0, sticky="ew")
+        link_row.grid_columnconfigure(0, weight=1)
 
-        # Top Action Bar
-        self.action_frame = ctk.CTkFrame(self.main_frame, fg_color="transparent")
-        self.action_frame.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        
-        self.fetch_btn = ctk.CTkButton(self.action_frame, text="1. Fetch Info", command=self.start_fetch, width=120)
-        self.fetch_btn.pack(side="left", padx=(0, 10))
-        
-        self.download_btn = ctk.CTkButton(self.action_frame, text="2. Download Selected", command=lambda: self.start_download(), state="disabled", width=150)
-        self.download_btn.pack(side="left", padx=10)
-        
-        self.cancel_btn = ctk.CTkButton(self.action_frame, text="Cancel", command=self.cancel_download, state="disabled", fg_color="#d35b58", hover_color="#8b0000", width=100)
-        self.cancel_btn.pack(side="left", padx=10)
+        self.url_entry = ctk.CTkEntry(
+            link_row,
+            placeholder_text="Paste a YouTube link",
+            height=38,
+            fg_color=COLOR_SURFACE,
+            border_color=COLOR_BORDER,
+            text_color=COLOR_TEXT,
+            placeholder_text_color=COLOR_MUTED,
+            font=font_body,
+        )
+        self.url_entry.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+        self.url_entry._entry.bind("<Return>", lambda _e: self.submit_entry_links(), add="+")
+        self.url_entry._entry.bind("<<Paste>>", self._on_entry_paste, add="+")
+        self.url_entry._entry.bind("<Control-KeyPress>", self._on_entry_control_key, add="+")
 
-        # Video List Header & Select All
-        self.list_header_frame = ctk.CTkFrame(self.main_frame, fg_color="transparent")
-        self.list_header_frame.grid(row=1, column=0, sticky="ew", pady=(10, 5))
-        
-        ctk.CTkLabel(self.list_header_frame, text="Playlist Videos", font=ctk.CTkFont(size=18, weight="bold")).pack(side="left")
-        
-        self.deselect_all_btn = ctk.CTkButton(self.list_header_frame, text="Deselect All", command=self.deselect_all, width=90, height=28, fg_color="#444", hover_color="#333")
-        self.deselect_all_btn.pack(side="right", padx=(10, 0))
-        self.select_all_btn = ctk.CTkButton(self.list_header_frame, text="Select All", command=self.select_all, width=90, height=28)
-        self.select_all_btn.pack(side="right")
+        self.paste_btn = ctk.CTkButton(
+            link_row,
+            text="Paste",
+            width=88,
+            height=38,
+            fg_color=COLOR_ACCENT,
+            hover_color=COLOR_ACCENT_HOVER,
+            text_color="#ffffff",
+            text_color_disabled=COLOR_MUTED,
+            font=font_btn,
+            command=self.paste_url,
+        )
+        self.paste_btn.grid(row=0, column=1)
 
-        # Scrollable Video List
-        self.video_list_frame = ctk.CTkScrollableFrame(self.main_frame)
-        self.video_list_frame.grid(row=2, column=0, sticky="nsew", pady=5)
+        self.link_feedback_label = ctk.CTkLabel(
+            root, text="", anchor="w", text_color=COLOR_ERROR, font=font_small, height=0
+        )
+        self.link_feedback_label.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+        self.link_feedback_label.grid_remove()
 
-        # Progress Area
-        self.prog_area_frame = ctk.CTkFrame(self.main_frame)
-        self.prog_area_frame.grid(row=3, column=0, sticky="ew", pady=(15, 0), ipady=10)
-        self.prog_area_frame.grid_columnconfigure(1, weight=1)
+        # 2. Options row
+        options_row = ctk.CTkFrame(root, fg_color="transparent")
+        options_row.grid(row=2, column=0, sticky="ew", pady=(12, 0))
+        options_row.grid_columnconfigure(4, weight=1)
 
-        self.video_info_label = ctk.CTkLabel(self.prog_area_frame, text="Ready. Please Paste URL and Fetch Info.", font=ctk.CTkFont(weight="bold"))
-        self.video_info_label.grid(row=0, column=0, columnspan=3, pady=(10, 10))
+        ctk.CTkLabel(options_row, text="Quality", text_color=COLOR_MUTED, font=font_body).grid(row=0, column=0, padx=(0, 8))
+        self.quality_menu = ctk.CTkOptionMenu(
+            options_row,
+            variable=self.quality_display_var,
+            values=[label for label, _ in QUALITY_OPTIONS],
+            width=126,
+            height=32,
+            fg_color=COLOR_CONTROL,
+            button_color=COLOR_CONTROL,
+            button_hover_color=COLOR_CONTROL_HOVER,
+            text_color=COLOR_TEXT,
+            font=font_body,
+            dropdown_font=font_body,
+            command=self._on_quality_selected,
+        )
+        self.quality_menu.grid(row=0, column=1, padx=(0, 18))
 
-        ctk.CTkLabel(self.prog_area_frame, text="Active:").grid(row=1, column=0, sticky="w", padx=15)
-        self.video_prog_bar = ctk.CTkProgressBar(self.prog_area_frame)
-        self.video_prog_bar.grid(row=1, column=1, sticky="ew", padx=10)
-        self.video_prog_bar.set(0)
-        self.video_pct_label = ctk.CTkLabel(self.prog_area_frame, text="0%", width=40)
-        self.video_pct_label.grid(row=1, column=2, padx=(0, 15))
+        ctk.CTkLabel(options_row, text="Subtitles", text_color=COLOR_MUTED, font=font_body).grid(row=0, column=2, padx=(0, 8))
+        self.subtitles_menu = ctk.CTkOptionMenu(
+            options_row,
+            variable=self.subtitles_display_var,
+            values=[label for label, _ in SUBTITLE_OPTIONS],
+            width=152,
+            height=32,
+            fg_color=COLOR_CONTROL,
+            button_color=COLOR_CONTROL,
+            button_hover_color=COLOR_CONTROL_HOVER,
+            text_color=COLOR_TEXT,
+            font=font_body,
+            dropdown_font=font_body,
+            command=self._on_subtitles_selected,
+        )
+        self.subtitles_menu.grid(row=0, column=3, padx=(0, 12))
 
-        ctk.CTkLabel(self.prog_area_frame, text="Total:").grid(row=2, column=0, sticky="w", padx=15, pady=10)
-        self.playlist_prog_bar = ctk.CTkProgressBar(self.prog_area_frame)
-        self.playlist_prog_bar.grid(row=2, column=1, sticky="ew", padx=10, pady=10)
-        self.playlist_prog_bar.set(0)
-        self.playlist_pct_label = ctk.CTkLabel(self.prog_area_frame, text="0%", width=40)
-        self.playlist_pct_label.grid(row=2, column=2, padx=(0, 15), pady=10)
+        self.settings_btn = ctk.CTkButton(
+            options_row,
+            text="Settings",
+            width=88,
+            height=32,
+            fg_color=COLOR_CONTROL,
+            hover_color=COLOR_CONTROL_HOVER,
+            text_color=COLOR_TEXT,
+            font=font_body,
+            command=self.open_settings,
+        )
+        self.settings_btn.grid(row=0, column=5, sticky="e")
 
-        self.stats_label = ctk.CTkLabel(self.prog_area_frame, text="Size: -- | Speed: -- | ETA: --", text_color="gray")
-        self.stats_label.grid(row=3, column=1, pady=(0, 5))
+        # 3. Folder row
+        folder_row = ctk.CTkFrame(root, fg_color="transparent")
+        folder_row.grid(row=3, column=0, sticky="ew", pady=(10, 0))
+        folder_row.grid_columnconfigure(0, weight=1)
 
-        # Log Area
-        self.log_area = ctk.CTkTextbox(self.main_frame, height=80)
-        self.log_area.grid(row=4, column=0, sticky="ew", pady=(15, 0))
-        self.log_area.configure(state="disabled")
+        self.folder_label = ctk.CTkLabel(
+            folder_row, text="", anchor="w", text_color=COLOR_MUTED, font=font_small
+        )
+        self.folder_label.grid(row=0, column=0, sticky="ew", padx=(0, 10))
+
+        self.change_folder_btn = ctk.CTkButton(
+            folder_row,
+            text="Change",
+            width=88,
+            height=28,
+            fg_color=COLOR_CONTROL,
+            hover_color=COLOR_CONTROL_HOVER,
+            text_color=COLOR_TEXT,
+            font=font_small,
+            command=self.browse_directory,
+        )
+        self.change_folder_btn.grid(row=0, column=1)
+
+        # 4. List card
+        list_card = ctk.CTkFrame(
+            root, fg_color=COLOR_SURFACE, border_width=1, border_color=COLOR_BORDER, corner_radius=10
+        )
+        list_card.grid(row=4, column=0, sticky="nsew", pady=(14, 14))
+        list_card.grid_columnconfigure(0, weight=1)
+        list_card.grid_rowconfigure(2, weight=1)
+
+        list_header = ctk.CTkFrame(list_card, fg_color="transparent")
+        list_header.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 8))
+        list_header.grid_columnconfigure(0, weight=1)
+
+        self.select_all_check = ctk.CTkCheckBox(
+            list_header,
+            text="All (0 videos)",
+            variable=self.select_all_var,
+            text_color=COLOR_TEXT,
+            text_color_disabled=COLOR_MUTED,
+            fg_color=COLOR_ACCENT,
+            hover_color=COLOR_ACCENT_HOVER,
+            font=font_body,
+            command=self.toggle_select_all,
+        )
+        self.select_all_check.grid(row=0, column=0, sticky="w")
+
+        self.clear_btn = ctk.CTkButton(
+            list_header,
+            text="Clear",
+            width=68,
+            height=28,
+            fg_color=COLOR_CONTROL,
+            hover_color=COLOR_CONTROL_HOVER,
+            text_color=COLOR_TEXT,
+            text_color_disabled=COLOR_MUTED,
+            font=font_small,
+            state="disabled",
+            command=self.clear_list,
+        )
+        self.clear_btn.grid(row=0, column=1, sticky="e")
+
+        ctk.CTkFrame(list_card, height=1, fg_color=COLOR_BORDER).grid(row=1, column=0, sticky="ew")
+
+        self.video_list_frame = ctk.CTkScrollableFrame(list_card, fg_color="transparent")
+        self.video_list_frame.grid(row=2, column=0, sticky="nsew", padx=4, pady=4)
+        self.video_list_frame.grid_columnconfigure(0, weight=1)
+        self.video_list_frame.bind("<Configure>", self._on_list_resize, add="+")
+        self._show_empty_state()
+
+        # 5. Footer
+        footer = ctk.CTkFrame(root, fg_color="transparent")
+        footer.grid(row=5, column=0, sticky="ew")
+        footer.grid_columnconfigure(0, weight=1)
+
+        status_row = ctk.CTkFrame(footer, fg_color="transparent")
+        status_row.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        status_row.grid_columnconfigure(0, weight=1)
+
+        self.status_label = ctk.CTkLabel(
+            status_row, text="Ready", anchor="w", text_color=COLOR_TEXT, font=font_bold
+        )
+        self.status_label.grid(row=0, column=0, sticky="w")
+
+        self.stats_label = ctk.CTkLabel(
+            status_row, text="", anchor="e", text_color=COLOR_MUTED, font=font_small
+        )
+        self.stats_label.grid(row=0, column=1, sticky="e")
+
+        self.playlist_prog_bar = ctk.CTkProgressBar(
+            footer, height=8, fg_color=COLOR_CONTROL, progress_color=COLOR_CONTROL
+        )
+        self.playlist_prog_bar.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        self._set_total_progress(0)
+
+        actions_row = ctk.CTkFrame(footer, fg_color="transparent")
+        actions_row.grid(row=2, column=0, sticky="ew")
+        actions_row.grid_columnconfigure(2, weight=1)
+
+        self.main_action_btn = ctk.CTkButton(
+            actions_row,
+            text="Download",
+            width=176,
+            height=38,
+            fg_color=COLOR_CONTROL,
+            hover_color=COLOR_CONTROL,
+            text_color="#ffffff",
+            text_color_disabled=COLOR_MUTED,
+            font=font_btn,
+            state="disabled",
+            command=self._on_main_button_click,
+        )
+        self.main_action_btn.grid(row=0, column=0, sticky="w")
+
+        self.add_action_btn = ctk.CTkButton(
+            actions_row,
+            text="",
+            width=136,
+            height=38,
+            fg_color=COLOR_ACCENT,
+            hover_color=COLOR_ACCENT_HOVER,
+            text_color="#ffffff",
+            font=font_btn,
+            command=lambda: self.start_download(),
+        )
+        self.add_action_btn.grid(row=0, column=1, sticky="w", padx=(10, 0))
+        self.add_action_btn.grid_remove()
+
+        self.open_folder_btn = ctk.CTkButton(
+            actions_row,
+            text="Open folder",
+            width=116,
+            height=38,
+            fg_color=COLOR_CONTROL,
+            hover_color=COLOR_CONTROL_HOVER,
+            text_color=COLOR_TEXT,
+            font=font_body,
+            command=self.open_folder,
+        )
+        self.open_folder_btn.grid(row=0, column=3, sticky="e")
+
+    def _ui_font(self, size=13, weight="normal"):
+        if UI_FONT_FAMILY:
+            return ctk.CTkFont(family=UI_FONT_FAMILY, size=size, weight=weight)
+        return ctk.CTkFont(size=size, weight=weight)
+
+    def _on_quality_selected(self, label):
+        self.quality_var.set(label_to_quality(label))
+        self.save_settings()
+
+    def _on_subtitles_selected(self, label):
+        enabled, lang = label_to_subtitles(label, self.sub_lang_var.get())
+        self.subtitles_var.set(enabled)
+        self.sub_lang_var.set(lang)
+        self.save_settings()
+
+    def _on_parallel_selected(self, value):
+        self.parallel_var.set(normalize_parallel(value))
+        self.save_settings()
+
+    def _get_scaling(self, kind='widget'):
+        # CustomTkinter exposes active scaling factors only via private _get_*_scaling methods
+        target = getattr(self, 'video_list_frame', None) if kind == 'widget' else (self if 'tk' in self.__dict__ else None)
+        getter = getattr(target, f'_get_{kind}_scaling', None)
+        return (getter() or 1.0) if callable(getter) else 1.0
+
+    def _available_folder_chars(self):
+        scale = self._get_scaling('widget')
+        try:
+            width = self.winfo_width() if 'tk' in self.__dict__ else 0
+        except tk.TclError:
+            width = 0
+        unscaled_width = (width / scale) if width >= 200 else float(WINDOW_DEFAULT_WIDTH)
+        return max(32, min(80, int((unscaled_width - 210) / 7.5)))
+
+    def _update_folder_label(self):
+        self.folder_label.configure(text=f"Save to: {shorten_path(self.save_dir, self._available_folder_chars())}")
+
+    def _set_total_progress(self, value):
+        clamped = max(0.0, min(1.0, float(value)))
+        self.playlist_prog_bar.configure(
+            progress_color=COLOR_CONTROL if clamped <= 0.0 else COLOR_ACCENT
+        )
+        self.playlist_prog_bar.set(clamped)
+
+    def _set_link_feedback(self, message="", is_error=True):
+        if message:
+            self.link_feedback_label.configure(
+                text=message, text_color=COLOR_ERROR if is_error else COLOR_MUTED
+            )
+            self.link_feedback_label.grid()
+        else:
+            self.link_feedback_label.configure(text="")
+            self.link_feedback_label.grid_remove()
+
+    def _set_entry_text(self, text):
+        was_disabled = self.url_entry.cget("state") == "disabled"
+        if was_disabled:
+            self.url_entry.configure(state="normal")
+        self.url_entry.delete(0, tk.END)
+        if text:
+            self.url_entry.insert(0, text)
+        if was_disabled:
+            self.url_entry.configure(state="disabled")
+
+    def _show_empty_state(self):
+        if self.empty_state_label is None or not self.empty_state_label.winfo_exists():
+            self.empty_state_label = ctk.CTkLabel(
+                self.video_list_frame,
+                text="Paste a YouTube link above to get started.",
+                text_color=COLOR_MUTED,
+                font=self._ui_font(13),
+            )
+            self.empty_state_label.grid(row=0, column=0, pady=80, sticky="ew")
+
+    def _hide_empty_state(self):
+        if self.empty_state_label is not None:
+            try:
+                self.empty_state_label.destroy()
+            except tk.TclError:
+                pass
+            self.empty_state_label = None
+
+    def _measure_title_width(self, text):
+        if self._row_font is not None:
+            return self._row_font.measure(text)
+        return len(text) * 7
+
+    def _available_title_width(self):
+        scale = self._get_scaling('widget')
+        try:
+            list_width = self.video_list_frame.winfo_width()
+        except (tk.TclError, AttributeError):
+            list_width = 0
+        unscaled_list_width = (list_width / scale) if list_width >= 200 else 680.0
+        # Reserve space for checkbox, status column, paddings, and scaled-font rounding
+        return max(140, int(unscaled_list_width - 180))
+
+    def _format_row_title(self, full_title):
+        return truncate_text_to_width(full_title, self._measure_title_width, self._available_title_width())
+
+    def _on_list_resize(self, event=None):
+        width = getattr(event, "width", 0)
+        if width and width == self._last_list_width:
+            return
+        if width:
+            self._last_list_width = width
+        if self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except tk.TclError:
+                pass
+        self._resize_after_id = self.after(40, self._refresh_row_titles)
+
+    def _refresh_row_titles(self):
+        self._resize_after_id = None
+        self._update_folder_label()
+        for key, lbl in list(self.video_list_labels.items()):
+            full_title = self.video_list_titles.get(key)
+            if full_title is not None:
+                try:
+                    lbl.configure(text=self._format_row_title(full_title))
+                except tk.TclError:
+                    pass
+
+    def open_settings(self):
+        if self.settings_window is None or not self.settings_window.winfo_exists():
+            win = ctk.CTkToplevel(self)
+            win.title("Settings")
+            win.geometry("500x520")
+            win.minsize(440, 420)
+            win.configure(fg_color=COLOR_BG)
+            win.protocol("WM_DELETE_WINDOW", self.close_settings)
+            win.grid_columnconfigure(0, weight=1)
+            win.grid_rowconfigure(2, weight=1)
+
+            font_body = self._ui_font(13)
+            font_small = self._ui_font(11)
+
+            options_card = ctk.CTkFrame(
+                win, fg_color=COLOR_SURFACE, border_width=1, border_color=COLOR_BORDER, corner_radius=10
+            )
+            options_card.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 12))
+            options_card.grid_columnconfigure(0, weight=1)
+
+            ctk.CTkLabel(
+                options_card, text="Download options", text_color=COLOR_TEXT,
+                font=self._ui_font(14, weight="bold"), anchor="w"
+            ).grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
+
+            parallel_row = ctk.CTkFrame(options_card, fg_color="transparent")
+            parallel_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 10))
+            parallel_row.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                parallel_row, text="Download at the same time", text_color=COLOR_TEXT, font=font_body, anchor="w"
+            ).grid(row=0, column=0, sticky="w")
+            ctk.CTkLabel(
+                parallel_row, text="Applies to the next download session", text_color=COLOR_MUTED,
+                font=font_small, anchor="w"
+            ).grid(row=1, column=0, sticky="w")
+            self.parallel_display_var.set(normalize_parallel(self.parallel_var.get()))
+            ctk.CTkOptionMenu(
+                parallel_row,
+                variable=self.parallel_display_var,
+                values=list(VALID_PARALLEL_VALUES),
+                width=72,
+                fg_color=COLOR_CONTROL,
+                button_color=COLOR_CONTROL,
+                button_hover_color=COLOR_CONTROL_HOVER,
+                text_color=COLOR_TEXT,
+                font=font_body,
+                dropdown_font=font_body,
+                command=self._on_parallel_selected,
+            ).grid(row=0, column=1, rowspan=2, sticky="e", padx=(12, 0))
+
+            ctk.CTkCheckBox(
+                options_card,
+                text="Use automatic captions when no others exist",
+                variable=self.auto_subtitles_var,
+                text_color=COLOR_TEXT,
+                fg_color=COLOR_ACCENT,
+                hover_color=COLOR_ACCENT_HOVER,
+                font=font_body,
+                command=self.save_settings,
+            ).grid(row=2, column=0, sticky="w", padx=16, pady=6)
+
+            ctk.CTkCheckBox(
+                options_card,
+                text="Put subtitles inside the video file",
+                variable=self.embed_subtitles_var,
+                text_color=COLOR_TEXT,
+                fg_color=COLOR_ACCENT,
+                hover_color=COLOR_ACCENT_HOVER,
+                font=font_body,
+                command=self.save_settings,
+            ).grid(row=3, column=0, sticky="w", padx=16, pady=6)
+
+            ctk.CTkCheckBox(
+                options_card,
+                text="Add the video's picture to the file",
+                variable=self.thumbnail_var,
+                text_color=COLOR_TEXT,
+                fg_color=COLOR_ACCENT,
+                hover_color=COLOR_ACCENT_HOVER,
+                font=font_body,
+                command=self.save_settings,
+            ).grid(row=4, column=0, sticky="w", padx=16, pady=(6, 14))
+
+            ctk.CTkLabel(
+                win, text="Activity log", text_color=COLOR_TEXT,
+                font=self._ui_font(13, weight="bold"), anchor="w"
+            ).grid(row=1, column=0, sticky="ew", padx=20, pady=(4, 4))
+
+            self.settings_log_box = ctk.CTkTextbox(
+                win, state="disabled", wrap="word",
+                fg_color=COLOR_SURFACE, border_width=1, border_color=COLOR_BORDER,
+                text_color=COLOR_MUTED, font=self._ui_font(12)
+            )
+            self.settings_log_box.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 12))
+
+            footer = ctk.CTkFrame(win, fg_color="transparent")
+            footer.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 16))
+            ctk.CTkButton(
+                footer, text="Close", width=96,
+                fg_color=COLOR_CONTROL, hover_color=COLOR_CONTROL_HOVER, text_color=COLOR_TEXT,
+                font=font_body, command=self.close_settings,
+            ).pack(side="right")
+
+            self.settings_window = win
+
+        self.parallel_display_var.set(normalize_parallel(self.parallel_var.get()))
+        self._render_log_buffer()
+        self._settings_open = True
+        self.settings_window.deiconify()
+        self.settings_window.lift()
+        self.settings_window.focus_force()
+
+    def close_settings(self):
+        self._settings_open = False
+        if self.settings_window is not None and self.settings_window.winfo_exists():
+            self.settings_window.withdraw()
+
+    def _render_log_buffer(self):
+        if self.settings_log_box is None:
+            return
+        lines = list(self.log_buffer)
+        self.settings_log_box.configure(state="normal")
+        self.settings_log_box.delete("1.0", "end")
+        if lines:
+            self.settings_log_box.insert("end", "\n".join(lines) + "\n")
+            self.settings_log_box.see("end")
+        self.settings_log_box.configure(state="disabled")
+        self._settings_log_lines = len(lines)
 
     def create_context_menu(self):
         self.context_menu = tk.Menu(self, tearoff=0)
         self.context_menu.add_command(label="Paste", command=self.paste_url)
-        self.url_entry.bind("<Button-3>", self.show_context_menu)
+        self.url_entry._entry.bind("<Button-3>", self.show_context_menu, add="+")
 
     def show_context_menu(self, event):
         self.context_menu.tk_popup(event.x_root, event.y_root)
 
-    def on_subs_toggle(self):
-        is_enabled = self.subtitles_var.get()
-        state = "normal" if is_enabled else "disabled"
-        text_color = "gray80" if is_enabled else "gray40"
-        
-        self.auto_subs_check.configure(state=state, text_color=text_color)
-        self.embed_subs_check.configure(state=state, text_color=text_color)
-        self.sub_lang_menu.configure(state=state)
-        self.save_settings()
-
     def save_settings(self):
         settings = {
-            'save_dir': self.dir_entry.get(),
-            'quality': self.quality_var.get(),
-            'subtitles': self.subtitles_var.get(),
-            'auto_subtitles': self.auto_subtitles_var.get(),
-            'embed_subtitles': self.embed_subtitles_var.get(),
-            'sub_lang': self.sub_lang_var.get(),
-            'thumbnails': self.thumbnail_var.get(),
-            'parallel_downloads': self.parallel_var.get()
+            'save_dir': self._stored_save_dir if self._stored_save_dir is not None else self.save_dir,
+            'quality': normalize_quality(self.quality_var.get()),
+            'subtitles': bool(self.subtitles_var.get()),
+            'auto_subtitles': bool(self.auto_subtitles_var.get()),
+            'embed_subtitles': bool(self.embed_subtitles_var.get()),
+            'sub_lang': normalize_sub_lang(self.sub_lang_var.get()),
+            'thumbnails': bool(self.thumbnail_var.get()),
+            'parallel_downloads': normalize_parallel(self.parallel_var.get()),
         }
+        settings_dir = os.path.dirname(os.path.abspath(SETTINGS_FILE)) or '.'
+        tmp_path = None
         try:
-            with open(SETTINGS_FILE, 'w') as f:
+            os.makedirs(settings_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix='.settings.', suffix='.tmp', dir=settings_dir)
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
                 json.dump(settings, f)
-        except:
-            pass
+            os.replace(tmp_path, SETTINGS_FILE)
+        except OSError:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     def load_settings(self):
+        self.save_dir = default_downloads_dir()
+        self._stored_save_dir = None
+        settings = {}
         try:
             if os.path.exists(SETTINGS_FILE):
-                with open(SETTINGS_FILE, 'r') as f:
-                    settings = json.load(f)
-                    if 'save_dir' in settings and os.path.exists(settings['save_dir']):
-                        self.dir_entry.configure(state="normal")
-                        self.dir_entry.insert(0, settings['save_dir'])
-                        self.dir_entry.configure(state="readonly")
-                    if 'quality' in settings:
-                        # Migrate old quality names to new labels
-                        quality_migration = {
-                            '1080p (Requires FFmpeg)': '1080p (FFmpeg)',
-                            '1080p': '1080p (FFmpeg)',
-                            '720p': '720p (FFmpeg)',
-                            '480p': '480p (FFmpeg)',
-                        }
-                        q = settings['quality']
-                        self.quality_var.set(quality_migration.get(q, q))
-                    if 'subtitles' in settings:
-                        self.subtitles_var.set(settings['subtitles'])
-                    if 'auto_subtitles' in settings:
-                        self.auto_subtitles_var.set(settings['auto_subtitles'])
-                    if 'embed_subtitles' in settings:
-                        self.embed_subtitles_var.set(settings['embed_subtitles'])
-                    if 'sub_lang' in settings:
-                        self.sub_lang_var.set(settings['sub_lang'])
-                    if 'thumbnails' in settings:
-                        self.thumbnail_var.set(settings['thumbnails'])
-                    if settings.get('parallel_downloads') in ("1", "2", "3", "4", "5"):
-                        self.parallel_var.set(settings['parallel_downloads'])
-        except:
-            pass
-        self.on_subs_toggle()
+                with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    settings = loaded
+        except (OSError, ValueError):
+            settings = {}
+
+        stored_dir = settings.get('save_dir')
+        if isinstance(stored_dir, str) and stored_dir.strip():
+            self._stored_save_dir = stored_dir.strip()
+            if os.path.isdir(self._stored_save_dir):
+                self.save_dir = self._stored_save_dir
+
+        quality = normalize_quality(settings.get('quality', DEFAULT_QUALITY))
+        subtitles = _coerce_bool(settings.get('subtitles'), False)
+        sub_lang = normalize_sub_lang(settings.get('sub_lang', DEFAULT_SUB_LANG))
+        parallel = normalize_parallel(settings.get('parallel_downloads', DEFAULT_PARALLEL))
+
+        self.quality_var.set(quality)
+        self.quality_display_var.set(quality_to_label(quality))
+        self.subtitles_var.set(subtitles)
+        self.sub_lang_var.set(sub_lang)
+        self.subtitles_display_var.set(subtitles_to_label(subtitles, sub_lang))
+        self.auto_subtitles_var.set(_coerce_bool(settings.get('auto_subtitles'), True))
+        self.embed_subtitles_var.set(_coerce_bool(settings.get('embed_subtitles'), True))
+        self.thumbnail_var.set(_coerce_bool(settings.get('thumbnails'), False))
+        self.parallel_var.set(parallel)
+        self.parallel_display_var.set(parallel)
+        self._update_folder_label()
 
     def cleanup_temp_files(self, output_path):
         """Remove leftover yt-dlp partial and metadata files belonging to output_path."""
@@ -618,175 +1326,499 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.log_message(f"Cleaned up {removed} temporary file(s).")
 
     def open_folder(self):
-        save_dir = self.dir_entry.get().strip()
-        if save_dir and os.path.exists(save_dir):
-            os.startfile(save_dir)
+        if self.save_dir and os.path.isdir(self.save_dir):
+            os.startfile(self.save_dir)
         else:
-            messagebox.showerror("Error", "Save directory not set or does not exist.")
-
-    def select_all(self):
-        for var in self.video_list_vars.values():
-            var.set(True)
-
-    def deselect_all(self):
-        for var in self.video_list_vars.values():
-            var.set(False)
+            messagebox.showerror("Error", "Save folder does not exist.")
 
     def browse_directory(self):
-        dir_path = filedialog.askdirectory()
+        dir_path = filedialog.askdirectory(initialdir=self.save_dir if os.path.isdir(self.save_dir) else None)
         if dir_path:
-            self.dir_entry.configure(state="normal")
-            self.dir_entry.delete(0, tk.END)
-            self.dir_entry.insert(0, dir_path)
-            self.dir_entry.configure(state="readonly")
+            self.save_dir = dir_path
+            self._stored_save_dir = dir_path
+            self._update_folder_label()
             self.save_settings()
 
-    def paste_url(self):
+    def _read_clipboard(self):
         try:
-            clipboard_content = self.clipboard_get().strip()
-            if not clipboard_content:
-                return
-            # Append on a new line so several playlists can be queued
-            existing = self.url_entry.get('1.0', 'end').strip()
-            self.url_entry.delete('1.0', 'end')
-            self.url_entry.insert('1.0', f"{existing}\n{clipboard_content}" if existing else clipboard_content)
+            return self.clipboard_get()
         except tk.TclError:
-            pass
+            return ""
 
-    def get_urls(self):
-        urls = []
-        for line in self.url_entry.get('1.0', 'end').splitlines():
-            line = line.strip()
-            if line and line not in urls:
-                urls.append(line)
-        return urls
+    def _on_entry_control_key(self, event):
+        # Support Ctrl+V on non-Latin (e.g. Arabic) keyboard layouts where keysym != 'v'
+        if getattr(event, "keycode", None) == 86 and getattr(event, "keysym", "").lower() != "v":
+            return self._on_entry_paste(event)
+        return None
+
+    def _on_entry_paste(self, _event=None):
+        if self.is_loading:
+            return "break"
+        clip = self._read_clipboard()
+        links = parse_links(clip)
+        if links:
+            self._set_entry_text(" ".join(links))
+            self.load_links(links)
+            return "break"
+        if clip:
+            inner = self.url_entry._entry
+            try:
+                if inner.selection_present():
+                    inner.delete("sel.first", "sel.last")
+            except tk.TclError:
+                pass
+            self.url_entry.insert(tk.INSERT, clip)
+        return "break"
+
+    def paste_url(self):
+        if self.is_loading:
+            return
+        clip = self._read_clipboard()
+        links = parse_links(clip)
+        if not links:
+            self._set_link_feedback("Clipboard does not contain a valid link.")
+            return
+        self._set_entry_text(" ".join(links))
+        self.load_links(links)
+
+    def submit_entry_links(self):
+        if self.is_loading:
+            return
+        links = parse_links(self.url_entry.get())
+        if not links:
+            self._set_link_feedback("Please paste a valid YouTube link.")
+            return
+        self.load_links(links)
+
+    def toggle_select_all(self):
+        target = bool(self.select_all_var.get())
+        with self.dl_cond:
+            finished = self.completed_keys | self.skipped_keys
+        for item in self.fetched_entries:
+            key = item['key']
+            if key in finished:
+                continue
+            var = self.video_list_vars.get(key)
+            if var is not None:
+                var.set(target)
+        self.update_action_buttons()
+
+    def on_row_check_toggle(self):
+        self.update_action_buttons()
+
+    def _cancel_pending_render(self):
+        self._render_token += 1
+        self._pending_render_items.clear()
+        self._render_active = False
+        if self._render_after_id is not None:
+            try:
+                self.after_cancel(self._render_after_id)
+            except (tk.TclError, AttributeError):
+                pass
+            self._render_after_id = None
+
+    def _clear_list_widgets(self):
+        for widget in self.video_list_frame.winfo_children():
+            widget.destroy()
+        self.video_list_rows.clear()
+        self.video_list_labels.clear()
+        self.video_list_status_labels.clear()
+        self.video_list_prog_bars.clear()
+        self.video_list_titles.clear()
+        self.video_list_vars.clear()
+        self.video_list_checks.clear()
+        self.row_status.clear()
+        self.empty_state_label = None
+        canvas = getattr(self.video_list_frame, '_parent_canvas', None)
+        if canvas is not None:
+            try:
+                canvas.yview_moveto(0.0)
+                canvas.configure(scrollregion=(0, 0, 0, 0))
+            except tk.TclError:
+                pass
+
+    def clear_list(self):
+        with self.dl_cond:
+            if self.is_downloading:
+                return
+            self.cancel_event.clear()
+            self.disk_full_aborted = False
+            self.completed_keys.clear()
+            self.skipped_keys.clear()
+            self.queued_keys.clear()
+            self.failed_videos = []
+            self.skipped_videos = []
+
+        self._load_token += 1
+        self._cancel_pending_render()
+        self._render_show_headers = False
+        self.is_loading = False
+        self.fetched_entries = []
+        self.loaded_urls.clear()
+        self.list_finished = False
+
+        self._clear_list_widgets()
+        self._show_empty_state()
+
+        self._set_link_feedback("")
+        self._set_total_progress(0)
+        self.status_label.configure(text="Ready")
+        self.stats_label.configure(text="")
+        self.update_action_buttons()
+
+    def _compute_current_button_state(self):
+        with self.dl_cond:
+            downloading = self.is_downloading
+            cancelling = downloading and self.cancel_event.is_set()
+            finished = self.completed_keys | self.skipped_keys
+            queued = set(self.queued_keys)
+
+        selected_count = 0
+        unqueued_selected_count = 0
+        selectable_count = 0
+        for item in self.fetched_entries:
+            key = item['key']
+            if key in finished:
+                continue
+            selectable_count += 1
+            var = self.video_list_vars.get(key)
+            if var is not None and var.get():
+                selected_count += 1
+                if key not in queued:
+                    unqueued_selected_count += 1
+
+        state = compute_action_buttons(
+            self.is_loading, downloading, cancelling, selected_count, unqueued_selected_count
+        )
+        return state, downloading, cancelling, selectable_count, selected_count
+
+    def update_action_buttons(self):
+        state, downloading, cancelling, selectable_count, selected_count = self._compute_current_button_state()
+        total_count = len(self.fetched_entries)
+        noun = "video" if total_count == 1 else "videos"
+        self.select_all_check.configure(
+            text=f"All ({total_count} {noun})",
+            state="normal" if selectable_count > 0 else "disabled",
+        )
+        self.select_all_var.set(selectable_count > 0 and selected_count == selectable_count)
+        self.clear_btn.configure(
+            state="normal" if (not downloading and not cancelling and (total_count > 0 or self.is_loading)) else "disabled"
+        )
+
+        input_enabled = not (self.is_loading or cancelling)
+        input_state = "normal" if input_enabled else "disabled"
+        self.url_entry.configure(state=input_state)
+        self.paste_btn.configure(
+            state=input_state,
+            fg_color=COLOR_ACCENT if input_enabled else COLOR_CONTROL,
+            hover_color=COLOR_ACCENT_HOVER if input_enabled else COLOR_CONTROL,
+        )
+
+        if state.main_enabled:
+            main_fg = COLOR_DANGER if state.main_danger else COLOR_ACCENT
+            main_hover = COLOR_DANGER_HOVER if state.main_danger else COLOR_ACCENT_HOVER
+        else:
+            main_fg = COLOR_CONTROL
+            main_hover = COLOR_CONTROL
+        self.main_action_btn.configure(
+            text=state.main_text,
+            state="normal" if state.main_enabled else "disabled",
+            fg_color=main_fg,
+            hover_color=main_hover,
+            text_color="#ffffff" if state.main_enabled else COLOR_MUTED,
+        )
+
+        if state.show_add:
+            self.add_action_btn.configure(text=state.add_text, state="normal")
+            self.add_action_btn.grid()
+        else:
+            self.add_action_btn.grid_remove()
+
+    def _on_main_button_click(self):
+        state, *_ = self._compute_current_button_state()
+        if state.main_action == 'cancel':
+            self.cancel_download()
+        elif state.main_action == 'download':
+            self.start_download()
 
     def log_message(self, message):
+        lines = str(message).splitlines() or [""]
+
         def _log():
-            self.log_area.configure(state="normal")
-            self.log_area.insert("end", message + "\n")
-            self.log_area.see("end")
-            self.log_area.configure(state="disabled")
+            self.log_buffer.extend(lines)
+            if not self._settings_open or self.settings_log_box is None:
+                return
+            try:
+                self.settings_log_box.configure(state="normal")
+                self.settings_log_box.insert("end", "\n".join(lines) + "\n")
+                self._settings_log_lines += len(lines)
+                overflow = self._settings_log_lines - LOG_MAX_LINES
+                if overflow > 0:
+                    self.settings_log_box.delete("1.0", f"{overflow + 1}.0")
+                    self._settings_log_lines -= overflow
+                self.settings_log_box.see("end")
+                self.settings_log_box.configure(state="disabled")
+            except tk.TclError:
+                pass
         self.after(0, _log)
 
     def populate_video_list(self, items, append=False):
         if not append:
-            for widget in self.video_list_frame.winfo_children():
-                widget.destroy()
-            self.video_list_labels.clear()
-            self.video_list_titles.clear()
-            self.video_list_vars.clear()
+            self._cancel_pending_render()
+            self._clear_list_widgets()
+            with self.dl_cond:
+                self.completed_keys.clear()
+                self.skipped_keys.clear()
             self._list_grid_row = 0
-            self._list_last_playlist = None
+            self._list_last_group = None
+            self._render_show_headers = len({(item['playlist'], item['subdir']) for item in items}) > 1
+        else:
+            self._render_show_headers = True
 
-        # Group videos under a header per playlist when several are listed
-        show_headers = append or len({item['playlist'] for item in items}) > 1
+        if not items:
+            if not self.fetched_entries:
+                self._show_empty_state()
+            self.update_action_buttons()
+            return
+
+        self._hide_empty_state()
+
+        # Register selection state for all items up front so counts work before late widget batches finish
         for item in items:
             key, index, entry = item['key'], item['index'], item['entry']
-
-            if show_headers and item['playlist'] != self._list_last_playlist:
-                self._list_last_playlist = item['playlist']
-                ctk.CTkLabel(self.video_list_frame, text=f"📁 {item['playlist']}", anchor="w",
-                             font=ctk.CTkFont(weight="bold")).grid(row=self._list_grid_row, column=0, sticky="ew", pady=(8, 2), padx=5)
-                self._list_grid_row += 1
-
             title = entry.get('title') or f'Video {index}'
-            if len(title) > 75: title = title[:72] + "..."
+            self.video_list_titles[key] = f"{index:02d} - {title}"
+            self.video_list_vars[key] = ctk.BooleanVar(value=True)
+            self.row_status[key] = 'waiting'
 
-            base_text = f"{index:02d} - {title}"
+        self._pending_render_items.extend(items)
+        self.update_action_buttons()
+        if not self._render_active:
+            self._render_active = True
+            self._render_row_batch(self._render_token)
 
-            row_frame = ctk.CTkFrame(self.video_list_frame, fg_color="transparent")
-            row_frame.grid(row=self._list_grid_row, column=0, sticky="ew", pady=2, padx=5)
+    def _render_row_batch(self, render_token):
+        if render_token != self._render_token:
+            self._render_active = False
+            self._render_after_id = None
+            return
+
+        drawn = 0
+        while drawn < ROW_RENDER_BATCH_SIZE and self._pending_render_items:
+            item = self._pending_render_items.popleft()
+            key = item['key']
+            if key not in self.video_list_titles:
+                continue
+
+            group = (item['playlist'], item['subdir'])
+            if self._render_show_headers and group != self._list_last_group:
+                ctk.CTkLabel(
+                    self.video_list_frame,
+                    text=item['playlist'],
+                    anchor="w",
+                    text_color=COLOR_MUTED,
+                    font=self._header_font,
+                ).grid(row=self._list_grid_row, column=0, sticky="ew", pady=(10, 4), padx=10)
+                self._list_grid_row += 1
+            self._list_last_group = group
+
+            row_frame = ctk.CTkFrame(self.video_list_frame, fg_color="transparent", height=ROW_HEIGHT)
+            row_frame.grid(row=self._list_grid_row, column=0, sticky="ew", padx=6, pady=1)
+            row_frame.grid_propagate(False)
+            row_frame.grid_columnconfigure(1, weight=1)
+            row_frame.grid_columnconfigure(2, minsize=96)
+            row_frame.grid_rowconfigure(0, minsize=28)
+            row_frame.grid_rowconfigure(1, minsize=6)
             self._list_grid_row += 1
 
-            var = ctk.BooleanVar(value=True)
-            self.video_list_vars[key] = var
+            current_status = self.row_status.get(key, 'waiting')
+            chk = ctk.CTkCheckBox(
+                row_frame,
+                text="",
+                variable=self.video_list_vars[key],
+                width=24,
+                fg_color=COLOR_ACCENT,
+                hover_color=COLOR_ACCENT_HOVER,
+                state="disabled" if current_status in ('done', 'skipped') else "normal",
+                command=self.on_row_check_toggle,
+            )
+            chk.grid(row=0, column=0, sticky="w", padx=(4, 4))
 
-            chk = ctk.CTkCheckBox(row_frame, text="", variable=var, width=24)
-            chk.pack(side="left")
+            title_lbl = ctk.CTkLabel(
+                row_frame,
+                text=self._format_row_title(self.video_list_titles[key]),
+                anchor="w",
+                text_color=COLOR_TEXT,
+                font=self._row_font,
+            )
+            title_lbl.grid(row=0, column=1, sticky="ew", padx=(2, 8))
 
-            lbl = ctk.CTkLabel(row_frame, text=f"⏳ {base_text}", anchor="w")
-            lbl.pack(side="left", fill="x", expand=True)
+            status_text, status_color = format_video_status(current_status)
+            status_lbl = ctk.CTkLabel(
+                row_frame,
+                text=status_text,
+                anchor="e",
+                width=90,
+                text_color=status_color,
+                font=self._status_font,
+            )
+            status_lbl.grid(row=0, column=2, sticky="e", padx=(0, 8))
 
-            self.video_list_labels[key] = lbl
-            self.video_list_titles[key] = base_text
+            self.video_list_rows[key] = row_frame
+            self.video_list_checks[key] = chk
+            self.video_list_labels[key] = title_lbl
+            self.video_list_status_labels[key] = status_lbl
+            drawn += 1
 
-    def update_video_status(self, key, status_icon, color=None, extra=""):
+        if self._pending_render_items:
+            self._render_after_id = self.after(1, lambda: self._render_row_batch(render_token))
+        else:
+            self._render_active = False
+            self._render_after_id = None
+
+    def _remove_row_progress_bar(self, key):
+        bar = self.video_list_prog_bars.pop(key, None)
+        if bar is not None:
+            try:
+                bar.destroy()
+            except tk.TclError:
+                pass
+
+    def update_video_status(self, key, status, percent=None):
+        status_text, color = format_video_status(status, percent)
+
         def _update():
-            if key in self.video_list_labels:
-                lbl = self.video_list_labels[key]
-                base_text = self.video_list_titles.get(key, "")
-                extra_text = f"{extra}  " if extra else ""
-                lbl.configure(text=f"{status_icon} {extra_text}{base_text}")
-                if color:
-                    lbl.configure(text_color=color)
+            if key not in self.video_list_titles:
+                return
+            self.row_status[key] = status
+            selection_changed = False
+            if status in ('done', 'skipped'):
+                var = self.video_list_vars.get(key)
+                if var is not None and var.get():
+                    var.set(False)
+                    selection_changed = True
+                chk = self.video_list_checks.get(key)
+                if chk is not None:
+                    chk.configure(state="disabled")
+
+            status_lbl = self.video_list_status_labels.get(key)
+            if status_lbl is not None:
+                status_lbl.configure(text=status_text, text_color=color)
+
+            if status == 'downloading':
+                row_frame = self.video_list_rows.get(key)
+                if row_frame is not None:
+                    clamped = max(0.0, min(1.0, percent or 0.0))
+                    bar = self.video_list_prog_bars.get(key)
+                    if bar is None:
+                        bar = ctk.CTkProgressBar(
+                            row_frame,
+                            height=4,
+                            fg_color=COLOR_CONTROL,
+                            progress_color=COLOR_CONTROL if clamped <= 0.0 else COLOR_ACCENT,
+                        )
+                        bar.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(2, 8), pady=(0, 2))
+                        self.video_list_prog_bars[key] = bar
+                    else:
+                        bar.configure(progress_color=COLOR_CONTROL if clamped <= 0.0 else COLOR_ACCENT)
+                    bar.set(clamped)
+            elif status in ('done', 'failed', 'skipped', 'cancelled', 'waiting'):
+                self._remove_row_progress_bar(key)
+
+            if selection_changed or status in ('done', 'skipped'):
+                self.update_action_buttons()
         self.after(0, _update)
 
     def update_ui_safe(self, widget, **kwargs):
         self.after(0, lambda: widget.configure(**kwargs))
-        
-    def update_progress_safe(self, bar, value, label, text):
-        def _update():
-            bar.set(value)
-            label.configure(text=text)
-        self.after(0, _update)
 
-    def start_fetch(self):
-        urls = self.get_urls()
+    def _has_selected_waiting_rows(self):
+        with self.dl_cond:
+            finished = self.completed_keys | self.skipped_keys
+        for item in self.fetched_entries:
+            key = item['key']
+            if key in finished:
+                continue
+            if self.row_status.get(key) == 'waiting':
+                var = self.video_list_vars.get(key)
+                if var is not None and var.get():
+                    return True
+        return False
+
+    def load_links(self, urls):
+        urls = [u for u in urls if u]
         if not urls:
-            messagebox.showerror("Error", "Please enter a valid YouTube URL.")
+            self._set_link_feedback("Please paste a valid YouTube link.")
             return
 
         with self.dl_cond:
             downloading = self.is_downloading
+            cancelling = downloading and self.cancel_event.is_set()
             if not downloading:
                 self.cancel_event.clear()
                 self.disk_full_aborted = False
 
-        # While downloading, fetched videos are appended to the list so they can be added to the queue
-        append = downloading and bool(self.fetched_entries)
-        self.fetch_btn.configure(state="disabled")
-        self.download_btn.configure(state="disabled")
-        if not append:
-            self.cancel_btn.configure(state="disabled")
-            self.log_area.configure(state="normal")
-            self.log_area.delete('1.0', tk.END)
-            self.log_area.configure(state="disabled")
+        if cancelling:
+            self._set_link_feedback("Wait for cancellation to finish before adding links.")
+            return
 
-        threading.Thread(target=self.fetch_process, args=(urls, append), daemon=True).start()
+        fresh = (not downloading) and (
+            not self.fetched_entries or (self.list_finished and not self._has_selected_waiting_rows())
+        )
+        append = not fresh
+        if append:
+            urls_to_fetch = [u for u in urls if u not in self.loaded_urls]
+            if not urls_to_fetch:
+                self._set_entry_text("")
+                self._set_link_feedback("Already in the list.", is_error=False)
+                return
+        else:
+            urls_to_fetch = list(urls)
 
-    def fetch_process(self, urls, append=False):
-        if not append:
-            self.update_ui_safe(self.video_info_label, text="Extracting Playlist Metadata...")
+        self._load_token += 1
+        token = self._load_token
+        self.is_loading = True
+        self._set_link_feedback("")
+        if not downloading:
+            label = "Loading link..." if len(urls_to_fetch) == 1 else f"Loading {len(urls_to_fetch)} links..."
+            self.status_label.configure(text=label)
+        self.update_action_buttons()
 
+        existing_snapshot = list(self.fetched_entries) if append else []
+        threading.Thread(
+            target=self.fetch_process,
+            args=(urls_to_fetch, append, token, existing_snapshot),
+            daemon=True,
+        ).start()
+
+    def fetch_process(self, urls, append=False, token=None, existing_entries=None):
         ydl_opts_info = {
             'extract_flat': 'in_playlist',
             'quiet': True,
             'no_warnings': True,
             'socket_timeout': SOCKET_TIMEOUT,
         }
-        existing = list(self.fetched_entries) if append else []
+        existing = list(existing_entries) if existing_entries is not None else (list(self.fetched_entries) if append else [])
         # With several URLs (or when adding to an existing list) each playlist gets its own subfolder;
         # a single URL saves directly into the chosen folder
         use_subdirs = append or len(urls) > 1
         items = []
         used_subdirs = {it['subdir'].lower() for it in existing if it['subdir']}
         failed_urls = []
+        succeeded_urls = []
         try:
             for url_num, url in enumerate(urls, start=1):
-                self.log_message(f"Extracting playlist info ({url_num}/{len(urls)}): {url}")
-                if not append:
-                    self.update_ui_safe(self.video_info_label, text=f"Extracting Playlist Metadata ({url_num}/{len(urls)})...")
+                self.log_message(f"Loading ({url_num}/{len(urls)}): {url}")
                 try:
                     with yt_dlp.YoutubeDL(dict(ydl_opts_info)) as ydl:
                         info = ydl.extract_info(url, download=False)
                 except Exception as e:
-                    self.log_message(f"Error fetching info for {url}: {str(e)}")
+                    self.log_message(f"Error loading {url}: {str(e)}")
                     failed_urls.append(url)
                     continue
 
                 if not info:
-                    self.log_message(f"Could not extract info for {url}. Check the URL or if the playlist is private.")
+                    self.log_message(f"Could not load {url}. Check the link or if it is private.")
                     failed_urls.append(url)
                     continue
 
@@ -809,73 +1841,109 @@ class YouTubeDownloaderApp(ctk.CTk):
                 for i, entry in enumerate(entries):
                     items.append({'key': len(existing) + len(items), 'index': i + 1, 'entry': entry,
                                   'playlist': playlist_title, 'subdir': subdir})
-                self.log_message(f"Found {len(entries)} videos in: {playlist_title}")
+                succeeded_urls.append(url)
+                self.log_message(f"Found {len(entries)} video(s) in: {playlist_title}")
 
-            if not items:
-                self.after(0, lambda: messagebox.showerror("Error", "Could not extract any videos. Check the URLs or if the playlists are private."))
-                self.reset_ui()
-                return
-
-            self.fetched_entries = existing + items
-            self.total_videos = len(self.fetched_entries)
-
-            if failed_urls:
-                msg = f"{len(failed_urls)} URL(s) could not be fetched and were skipped:\n\n" + "\n".join(failed_urls)
-                self.after(0, lambda: messagebox.showwarning("Some URLs Failed", msg))
-
-            playlist_count = len(urls) - len(failed_urls)
-            if append:
-                self.log_message(f"Added {len(items)} videos from {playlist_count} playlist(s). Click 'Add to Queue' to download them.")
-            else:
-                self.log_message(f"Found {len(items)} videos in {playlist_count} playlist(s).")
-                self.update_ui_safe(self.video_info_label, text=f"Ready to download. {len(items)} videos found in {playlist_count} playlist(s). Please select videos and click Download.")
-
-            self.after(0, lambda: self.populate_video_list(items, append=append))
-            self.reset_ui()
-
+            self.after(0, lambda: self._on_fetch_complete(token, items, failed_urls, succeeded_urls, append))
         except Exception as e:
-            self.log_message(f"Error fetching info: {str(e)}")
-            self.after(0, lambda: messagebox.showerror("Error", f"Failed to fetch info:\n{str(e)}"))
-            self.reset_ui()
+            self.log_message(f"Error loading link: {str(e)}")
+            self.after(0, lambda: self._on_fetch_complete(token, [], list(urls), [], append))
+
+    def _on_fetch_complete(self, token, items, failed_urls, succeeded_urls, append):
+        if token is not None and token != self._load_token:
+            return
+
+        self.is_loading = False
+        with self.dl_cond:
+            downloading = self.is_downloading
+
+        if not items:
+            self._set_entry_text(" ".join(failed_urls))
+            self._set_link_feedback("Could not load that link. Check the URL or if the playlist is private.")
+            if not downloading:
+                self.status_label.configure(text="Ready")
+            self.update_action_buttons()
+            return
+
+        if not append:
+            self.fetched_entries = []
+            self.loaded_urls.clear()
+            self.list_finished = False
+            self._set_total_progress(0)
+            self.stats_label.configure(text="")
+
+        base_key = len(self.fetched_entries)
+        for offset, item in enumerate(items):
+            item['key'] = base_key + offset
+
+        self.fetched_entries.extend(items)
+        self.loaded_urls.update(succeeded_urls)
+
+        if failed_urls:
+            self._set_entry_text(" ".join(failed_urls))
+            self._set_link_feedback(
+                f"Loaded {len(items)} video(s), but {len(failed_urls)} link(s) could not be loaded."
+            )
+        else:
+            self._set_entry_text("")
+            self._set_link_feedback("")
+
+        if not downloading:
+            noun = "video" if len(self.fetched_entries) == 1 else "videos"
+            self.status_label.configure(text=f"Ready ({len(self.fetched_entries)} {noun})")
+
+        self.populate_video_list(items, append=append)
+        self.update_action_buttons()
 
     def start_download(self, specific_entries=None):
-        save_dir = self.dir_entry.get().strip()
+        save_dir = self.save_dir.strip() if isinstance(self.save_dir, str) else ""
 
         if not save_dir:
             messagebox.showerror("Error", "Please select a save directory.")
             return
 
+        with self.dl_cond:
+            finished_keys = self.completed_keys | self.skipped_keys
+            downloading_now = self.is_downloading
+            queued_now = set(self.queued_keys)
+
         entries_to_download = []
         if specific_entries is None:
             if not self.fetched_entries:
-                messagebox.showerror("Error", "No metadata fetched. Please click 'Fetch Info' first.")
                 return
 
             for item in self.fetched_entries:
-                var = self.video_list_vars.get(item['key'])
+                key = item['key']
+                var = self.video_list_vars.get(key)
+                if key in finished_keys:
+                    continue
                 # Videos already in the running queue are not added twice
-                if var and var.get() and not (self.is_downloading and item['key'] in self.queued_keys):
-                    entries_to_download.append((item['key'], item))
+                if var and var.get() and not (downloading_now and key in queued_now):
+                    entries_to_download.append((key, item))
 
             if not entries_to_download:
-                messagebox.showerror("Error", "No new videos selected for download.")
                 return
         else:
-            entries_to_download = specific_entries
+            entries_to_download = [
+                (key, item) for key, item in specific_entries if key not in finished_keys
+            ]
+            if not entries_to_download:
+                return
 
-        quality = self.quality_var.get()
+        options = self.snapshot_download_options()
 
         # A download session is already running: just add to its queue
         with self.dl_cond:
             if self.is_downloading:
                 if self.cancel_event.is_set():
                     return
-                self.enqueue_jobs_locked(entries_to_download, save_dir, quality)
+                self.enqueue_jobs_locked(entries_to_download, save_dir, options)
                 added = True
             else:
                 self.cancel_event.clear()
                 self.is_downloading = True
                 self.workers_enabled = False
+                self.list_finished = False
                 self.job_queue.clear()
                 self.queued_keys = set()
                 self.active_progress = {}
@@ -886,34 +1954,41 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.total_selected = 0
                 self.done_count = 0
                 self.worker_count = 0
-                self.max_parallel = int(self.parallel_var.get())
-                self.enqueue_jobs_locked(entries_to_download, save_dir, quality)
+                self.max_parallel = int(normalize_parallel(self.parallel_var.get()))
+                self.enqueue_jobs_locked(entries_to_download, save_dir, options)
                 added = False
 
         for key, _ in entries_to_download:
-            self.update_video_status(key, "⏳")
+            self.update_video_status(key, 'waiting')
 
         if added:
             self.log_message(f"Added {len(entries_to_download)} video(s) to the download queue.")
+            self.update_action_buttons()
             self.refresh_progress()
             return
 
-        # UI state updates
+        self._set_total_progress(0)
+        self.status_label.configure(text="Starting download...")
+        self.stats_label.configure(text=format_footer_stats(0, len(entries_to_download)))
         self.reset_ui()
 
-        self.video_prog_bar.set(0)
-        self.playlist_prog_bar.set(0)
-        self.video_pct_label.configure(text="0%")
-        self.playlist_pct_label.configure(text="0%")
-        self.stats_label.configure(text="Size: -- | Speed: -- | ETA: --")
-
-        self.download_thread = threading.Thread(target=self.download_process, args=(quality, entries_to_download), daemon=True)
+        self.download_thread = threading.Thread(target=self.download_process, args=(options, entries_to_download), daemon=True)
         self.download_thread.start()
 
-    def enqueue_jobs_locked(self, entries, save_dir, quality):
+    def snapshot_download_options(self):
+        return DownloadOptions(
+            quality=self.quality_var.get(),
+            subtitles=bool(self.subtitles_var.get()),
+            auto_subtitles=bool(self.auto_subtitles_var.get()),
+            embed_subtitles=bool(self.embed_subtitles_var.get()),
+            sub_lang=self.sub_lang_var.get(),
+            thumbnails=bool(self.thumbnail_var.get()),
+        )
+
+    def enqueue_jobs_locked(self, entries, save_dir, options):
         """Add jobs to the shared queue. Caller must hold self.dl_cond."""
         for key, item in entries:
-            self.job_queue.append((key, item, save_dir, quality))
+            self.job_queue.append((key, item, save_dir, options))
             self.queued_keys.add(key)
             self.total_selected += 1
         if self.workers_enabled:
@@ -922,17 +1997,24 @@ class YouTubeDownloaderApp(ctk.CTk):
     def spawn_workers_locked(self):
         """Start workers up to the parallel limit. Caller must hold self.dl_cond."""
         needed = min(self.max_parallel - self.worker_count, len(self.job_queue))
-        for _ in range(max(0, needed)):
+        spawned = max(0, needed)
+        for _ in range(spawned):
             self.worker_count += 1
             threading.Thread(target=self.download_worker, daemon=True).start()
+        return spawned
 
     def cancel_download(self):
         with self.dl_cond:
             self.cancel_event.set()
+            cancelled_keys = [key for key, *_ in self.job_queue]
             self.job_queue.clear()
             self.dl_cond.notify_all()
-        self.cancel_btn.configure(state="disabled")
-        self.download_btn.configure(state="disabled")
+        self._load_token += 1
+        self.is_loading = False
+        for key in cancelled_keys:
+            self.update_video_status(key, 'cancelled')
+        self.status_label.configure(text="Cancelling...")
+        self.update_action_buttons()
         self.log_message("Cancelling download... Please wait.")
 
     def wait_before_retry(self, n):
@@ -942,8 +2024,9 @@ class YouTubeDownloaderApp(ctk.CTk):
         # Wait already elapsed above; returning 0 stops yt-dlp from sleeping a second time uninterruptibly
         return 0
 
-    def get_ydl_opts(self, quality, save_dir, video_index):
+    def get_ydl_opts(self, options, save_dir, video_index):
         index_str = str(video_index).zfill(2)
+        quality = options.quality
         opts = {
             'outtmpl': os.path.join(save_dir, f'{index_str} - %(title)s.%(ext)s'),
             'nocheckcertificate': True,
@@ -980,13 +2063,13 @@ class YouTubeDownloaderApp(ctk.CTk):
                 'preferredcodec': 'mp3',
                 'preferredquality': '192',
             }]
-            
-        if self.subtitles_var.get():
+
+        if options.subtitles:
             opts['writesubtitles'] = True
-            if self.auto_subtitles_var.get():
+            if options.auto_subtitles:
                 opts['writeautomaticsub'] = True
-            
-            lang_val = self.sub_lang_var.get()
+
+            lang_val = options.sub_lang
             if "Arabic Only" in lang_val:
                 # Request Arabic and English fallback so we can translate if Arabic isn't uploaded
                 opts['subtitleslangs'] = ['ar', 'ar.*', 'en', 'en.*']
@@ -996,16 +2079,16 @@ class YouTubeDownloaderApp(ctk.CTk):
                 opts['subtitleslangs'] = ['all']
             else: # Default: Arabic + English
                 opts['subtitleslangs'] = ['ar', 'ar.*', 'en', 'en.*']
-                
+
             opts['subtitlesformat'] = 'srt/best'
-            
+
             if 'postprocessors' not in opts:
                 opts['postprocessors'] = []
-                
+
             # Convert downloaded subtitles to SRT for universal compatibility
             opts['postprocessors'].append({'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'})
-            
-        if self.thumbnail_var.get():
+
+        if options.thumbnails:
             opts['writethumbnail'] = True
             if 'postprocessors' not in opts:
                 opts['postprocessors'] = []
@@ -1013,24 +2096,6 @@ class YouTubeDownloaderApp(ctk.CTk):
             opts['postprocessors'].append({'key': 'FFmpegMetadata'})
 
         return opts
-
-    def format_bytes(self, bytes_val):
-        if not bytes_val: return "Unknown"
-        mb = bytes_val / (1024 * 1024)
-        return f"{mb:.2f} MB"
-
-    def format_speed(self, speed):
-        if not speed: return "--"
-        if speed < 1024: return f"{speed:.1f} B/s"
-        elif speed < 1024**2: return f"{speed/1024:.1f} KB/s"
-        else: return f"{speed/(1024**2):.1f} MB/s"
-
-    def format_eta(self, eta):
-        if not eta: return "--"
-        m, s = divmod(int(eta), 60)
-        h, m = divmod(m, 60)
-        if h > 0: return f"{h:02d}:{m:02d}:{s:02d}"
-        return f"{m:02d}:{s:02d}"
 
     def make_progress_hook(self, key, is_multi_stream):
         """Build a progress hook with its own state, so parallel downloads don't share counters."""
@@ -1067,7 +2132,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 now = time.monotonic()
                 if now - state['last_ui'] >= 0.3:
                     state['last_ui'] = now
-                    self.update_video_status(key, "🔽", "white", extra=f"{percent*100:.0f}%")
+                    self.update_video_status(key, 'downloading', percent=percent)
                     self.refresh_progress()
 
             elif d['status'] == 'finished':
@@ -1078,33 +2143,51 @@ class YouTubeDownloaderApp(ctk.CTk):
                     self.active_progress[key] = 1.0
                     self.active_speed[key] = 0
                 self.log_message(f"Finished downloading: {os.path.basename(filename)}")
-                self.update_video_status(key, "⚙️", "white", extra="Processing")
+                self.update_video_status(key, 'processing')
                 self.refresh_progress()
 
         return hook
 
     def refresh_progress(self):
-        with self.dl_cond:
-            active = dict(self.active_progress)
-            speed = sum(self.active_speed.values())
-            total = self.total_selected
-            done = self.done_count
-            queued = len(self.job_queue)
-
-        current = sum(active.values()) / len(active) if active else 0
-        overall = (done + sum(active.values())) / total if total else 0
-
         def _update():
-            self.video_prog_bar.set(current)
-            self.video_pct_label.configure(text=f"{current*100:.0f}%")
-            self.playlist_prog_bar.set(overall)
-            self.playlist_pct_label.configure(text=f"{overall*100:.1f}%")
-            self.stats_label.configure(text=f"Active: {len(active)} | Queued: {queued} | Done: {done}/{total} | Speed: {self.format_speed(speed)}")
-            if self.is_downloading and not self.cancel_event.is_set():
-                self.video_info_label.configure(text=f"Downloading {len(active)} video(s) at once — {done} of {total} finished")
+            with self.dl_cond:
+                active = dict(self.active_progress)
+                speed = sum(self.active_speed.values())
+                total = self.total_selected
+                done = self.done_count
+                failed = len(self.failed_videos)
+                skipped = len(self.skipped_videos)
+                downloading = self.is_downloading and not self.cancel_event.is_set()
+
+            finished = done + failed + skipped
+            overall = min(1.0, (finished + sum(active.values())) / total) if total else 0.0
+            stats_text = format_footer_stats(
+                done, total, failed=failed, skipped=skipped, speed=speed, downloading=downloading
+            )
+            self._set_total_progress(overall)
+            self.stats_label.configure(text=stats_text)
+            if downloading:
+                self.status_label.configure(text="Downloading...")
         self.after(0, _update)
 
-    def download_process(self, quality, entries_to_dl):
+    def _close_session_locked(self):
+        """End the session once no workers remain. Caller must hold self.dl_cond."""
+        self.is_downloading = False
+        self.workers_enabled = False
+        self.job_queue.clear()
+
+    def _show_dialog_after_reset(self, show_fn):
+        def _run():
+            self.update_action_buttons()
+            if 'tk' in self.__dict__:
+                try:
+                    self.update_idletasks()
+                except tk.TclError:
+                    pass
+            show_fn()
+        self.after(0, _run)
+
+    def download_process(self, options, entries_to_dl):
         """Session controller: runs the pre-checks, then lets worker threads drain the queue."""
         session_closed = False
         try:
@@ -1112,45 +2195,85 @@ class YouTubeDownloaderApp(ctk.CTk):
                 err = ("FFmpeg is not installed or not in PATH!\n\n"
                        "FFmpeg is required for downloading and merging video+audio streams.\n"
                        "Please install FFmpeg or place ffmpeg.exe next to the program.")
-                self.after(0, lambda: messagebox.showerror("FFmpeg Missing", err))
+                with self.dl_cond:
+                    self._close_session_locked()
+                    session_closed = True
+                self.update_ui_safe(self.status_label, text="Stopped: FFmpeg is missing")
+                self.reset_ui()
+                self._show_dialog_after_reset(lambda: messagebox.showerror("FFmpeg Missing", err))
                 return
 
-            if not self.check_quality_available(quality, entries_to_dl):
+            self._pending_quality_error = None
+            quality_ok = self.check_quality_available(options, entries_to_dl)
+            pending_quality_error = self._pending_quality_error
+
+            if not quality_ok:
+                with self.dl_cond:
+                    self._close_session_locked()
+                    session_closed = True
+                    cancelled = self.cancel_event.is_set()
+                if pending_quality_error and not cancelled:
+                    self.update_ui_safe(self.status_label, text="Selected quality not available")
+                self.reset_ui()
+                if pending_quality_error and not cancelled:
+                    self._show_dialog_after_reset(
+                        lambda msg=pending_quality_error: messagebox.showwarning("Quality Not Available", msg)
+                    )
                 return
 
+            workers_ran = False
             with self.dl_cond:
                 if self.cancel_event.is_set():
                     return
                 self.workers_enabled = True
-                self.spawn_workers_locked()
+                if self.spawn_workers_locked() > 0:
+                    workers_ran = True
+            if workers_ran:
+                self.refresh_progress()
+            with self.dl_cond:
                 # Wait until the queue is drained; jobs may keep being added while we wait
                 while self.worker_count > 0 or (self.job_queue and not self.cancel_event.is_set()):
                     if self.job_queue and self.worker_count == 0:
-                        self.spawn_workers_locked()
+                        if self.spawn_workers_locked() > 0:
+                            workers_ran = True
                     self.dl_cond.wait(timeout=0.5)
                 # Ending the session under the lock means nothing can be queued into a finished session
-                self.is_downloading = False
-                self.workers_enabled = False
+                self._close_session_locked()
                 session_closed = True
+                cancelled = self.cancel_event.is_set()
+                if workers_ran and not cancelled:
+                    self.list_finished = True
                 failed_videos = list(self.failed_videos)
                 skipped_videos = list(self.skipped_videos)
                 total_selected = self.total_selected
 
             self.refresh_progress()
+            self.reset_ui()
 
-            if not self.cancel_event.is_set():
+            if not cancelled:
                 self._report_session_completion(failed_videos, skipped_videos, total_selected)
 
         except Exception as e:
-            self.log_message(f"A fatal error occurred: {str(e)}")
-            self.after(0, lambda: messagebox.showerror("Error", f"A fatal error occurred:\n{str(e)}"))
+            err_text = str(e)
+            self.log_message(f"A fatal error occurred: {err_text}")
+            if not session_closed:
+                with self.dl_cond:
+                    self.cancel_event.set()
+                    self.job_queue.clear()
+                    self.dl_cond.notify_all()
+                    while self.worker_count > 0:
+                        self.dl_cond.wait(timeout=0.5)
+                    self._close_session_locked()
+                    session_closed = True
+            self.reset_ui()
+            self._show_dialog_after_reset(
+                lambda msg=err_text: messagebox.showerror("Error", f"A fatal error occurred:\n{msg}")
+            )
         finally:
             if not session_closed:
                 with self.dl_cond:
-                    self.is_downloading = False
-                    self.workers_enabled = False
-                    self.job_queue.clear()
-            self.reset_ui()
+                    self._close_session_locked()
+                self.reset_ui()
 
     def _report_session_completion(self, failed_videos, skipped_videos, total_selected):
         n_failed = len(failed_videos)
@@ -1160,48 +2283,39 @@ class YouTubeDownloaderApp(ctk.CTk):
         if n_failed:
             if n_skipped:
                 self.log_message(f"Completed with {n_failed} error(s) and {n_skipped} unavailable skipped.")
-                self.update_ui_safe(self.video_info_label, text=f"Finished with {n_failed} error(s), {n_skipped} skipped.")
+                self.update_ui_safe(self.status_label, text=f"Finished with {n_failed} failed and {n_skipped} skipped")
                 prompt_msg = (
                     f"{n_failed} video(s) failed to download ({n_skipped} unavailable video(s) skipped).\n"
                     f"Do you want to retry downloading the failed video(s)?"
                 )
             else:
                 self.log_message(f"Completed with {n_failed} errors.")
-                self.update_ui_safe(self.video_info_label, text="Finished with errors.")
+                self.update_ui_safe(self.status_label, text=f"Finished with {n_failed} failed")
                 prompt_msg = f"{n_failed} video(s) failed to download.\nDo you want to retry downloading them?"
 
             def prompt_retry():
                 if messagebox.askyesno("Retry Failed", prompt_msg):
-                    self.total_videos = len(failed_videos)
                     self.start_download(specific_entries=failed_videos)
                 else:
                     self.reset_ui()
-            self.after(0, prompt_retry)
+            self._show_dialog_after_reset(prompt_retry)
             return
 
         if n_skipped:
             if n_ok == 0:
                 self.log_message(f"No videos downloaded; all {n_skipped} unavailable video(s) were skipped.")
-                self.update_ui_safe(self.video_info_label, text=f"Finished ({n_skipped} skipped).")
-                self.after(0, lambda: messagebox.showinfo(
-                    "No Videos Downloaded",
-                    f"All {n_skipped} selected video(s) were unavailable and skipped.",
-                ))
+                self.update_ui_safe(self.status_label, text=f"No videos downloaded ({n_skipped} skipped)")
             else:
                 self.log_message(f"Completed: {n_ok} downloaded, {n_skipped} unavailable skipped.")
-                self.update_ui_safe(self.video_info_label, text=f"Completed ({n_skipped} skipped).")
-                self.after(0, lambda: messagebox.showinfo(
-                    "Completed",
-                    f"Download finished: {n_ok} downloaded, {n_skipped} unavailable video(s) skipped.",
-                ))
+                self.update_ui_safe(self.status_label, text=f"Finished ({n_skipped} skipped)")
             return
 
         self.log_message("All downloads completed successfully!")
-        self.update_ui_safe(self.video_info_label, text="Completed!")
-        self.after(0, lambda: messagebox.showinfo("Success", "Download process finished!"))
+        self.update_ui_safe(self.status_label, text="All downloads finished")
 
-    def check_quality_available(self, quality, entries_to_dl):
+    def check_quality_available(self, options, entries_to_dl):
         """Before downloading, check if the requested quality actually exists. Returns False to stop."""
+        quality = options.quality
         requested_height = None
         if "1080p" in quality:
             requested_height = 1080
@@ -1213,7 +2327,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         if not requested_height or "Audio Only" in quality:
             return True
 
-        self.update_ui_safe(self.video_info_label, text="Checking available quality...")
+        self.update_ui_safe(self.status_label, text="Checking available quality...")
         self.log_message("Checking available video quality...")
 
         # Pick the first valid video to check
@@ -1265,7 +2379,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                         f"Available qualities: {available_str}\n\n"
                         f"Please go back and select a different quality."
                     )
-                    self.after(0, lambda msg=err_msg: messagebox.showwarning("Quality Not Available", msg))
+                    self._pending_quality_error = err_msg
                     self.log_message(f"⚠️ {requested_height}p not available. Max: {max_height}p. Download stopped.")
                     return False
                 self.log_message(f"✅ Quality check passed: {max_height}p available.")
@@ -1282,31 +2396,37 @@ class YouTubeDownloaderApp(ctk.CTk):
                 with self.dl_cond:
                     if self.cancel_event.is_set() or not self.job_queue:
                         break
-                    key, item, save_dir, quality = self.job_queue.popleft()
+                    key, item, save_dir, options = self.job_queue.popleft()
                     self.active_progress[key] = 0.0
 
-                result = self.download_one(key, item, save_dir, quality)
+                result = self.download_one(key, item, save_dir, options)
 
                 show_disk_full = False
+                cancelled_keys = []
                 with self.dl_cond:
                     self.active_progress.pop(key, None)
                     self.active_speed.pop(key, None)
-                    self.done_count += 1
-                    if result == 'failed':
+                    if result == 'ok':
+                        self.done_count += 1
+                        self.completed_keys.add(key)
+                    elif result == 'failed':
                         self.failed_videos.append((key, item))
                     elif result == 'unavailable':
                         self.skipped_videos.append((key, item))
+                        self.skipped_keys.add(key)
                     elif result == 'disk_full':
                         if not self.disk_full_aborted:
                             self.disk_full_aborted = True
                             show_disk_full = True
                         self.cancel_event.set()
+                        cancelled_keys = [queued_key for queued_key, *_ in self.job_queue]
                         self.job_queue.clear()
                         self.dl_cond.notify_all()
+                for queued_key in cancelled_keys:
+                    self.update_video_status(queued_key, 'cancelled')
                 if show_disk_full:
                     def _notify_disk_full():
-                        self.cancel_btn.configure(state="disabled")
-                        self.download_btn.configure(state="disabled")
+                        self.update_action_buttons()
                         messagebox.showerror("Disk Error", "Insufficient disk space to continue.")
                     self.after(0, _notify_disk_full)
                 self.refresh_progress()
@@ -1315,7 +2435,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.worker_count -= 1
                 self.dl_cond.notify_all()
 
-    def _download_media(self, key, item, video_dir, quality):
+    def _download_media(self, key, item, video_dir, options):
         """Run yt-dlp with fresh-URL retries on HTTP 403.
         Returns ('ok', output_path) or (failure_kind, error_message)."""
         entry = item['entry']
@@ -1330,7 +2450,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             # YoutubeDL mutates its options dict, so every attempt builds fresh options, hooks, and logger
             error_collector = YtdlpErrorCollector()
             output_paths = []
-            ydl_opts = self.get_ydl_opts(quality, video_dir, video_index)
+            ydl_opts = self.get_ydl_opts(options, video_dir, video_index)
             ydl_opts['progress_hooks'] = [self.make_progress_hook(key, '+' in ydl_opts.get('format', ''))]
             ydl_opts['post_hooks'] = [output_paths.append]
             ydl_opts['logger'] = error_collector
@@ -1343,7 +2463,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             output_path = output_paths[-1] if output_paths else None
             if output_path and os.path.isfile(output_path):
-                if "Audio Only" not in quality or output_path.lower().endswith('.mp3'):
+                if "Audio Only" not in options.quality or output_path.lower().endswith('.mp3'):
                     return 'ok', output_path
                 fallback = "Audio conversion to MP3 failed."
             else:
@@ -1359,40 +2479,42 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             return ('failed' if failure_kind == 'http_403' else failure_kind), err_msg
 
-    def download_one(self, key, item, save_dir, quality):
+    def download_one(self, key, item, save_dir, options):
         """Download and post-process one video. Returns 'ok', 'failed', 'unavailable', 'cancelled' or 'disk_full'."""
         entry = item['entry']
         video_url = get_entry_url(entry)
         if not video_url:
-            self.update_video_status(key, "❌", "#d35b58")
+            self.update_video_status(key, 'failed')
             return 'failed'
 
         video_index = item['index']
         title = entry.get('title') or f'Video {video_index}'
         self.log_message(f"Starting: {title}")
-        self.update_video_status(key, "🔽", "white", extra="0%")
+        self.update_video_status(key, 'downloading', percent=0.0)
 
         try:
             # Each queued playlist downloads into its own subfolder
             video_dir = os.path.join(save_dir, item['subdir']) if item['subdir'] else save_dir
             os.makedirs(video_dir, exist_ok=True)
 
-            outcome, detail = self._download_media(key, item, video_dir, quality)
+            outcome, detail = self._download_media(key, item, video_dir, options)
             if outcome == 'unavailable':
+                with self.dl_cond:
+                    self.skipped_keys.add(key)
                 self.log_message(f"Skipped (unavailable): {title} — {detail}")
-                self.update_video_status(key, "⏭️", "gray", extra="Skipped")
+                self.update_video_status(key, 'skipped')
                 return 'unavailable'
             if outcome != 'ok':
                 self.log_message(f"Error downloading {title}: {detail}")
-                self.update_video_status(key, "❌", "#d35b58")
+                self.update_video_status(key, 'failed')
                 return outcome
             output_path = detail
             # Audio Only skips cleanup so a paused video download of the same title stays resumable
-            if "Audio Only" not in quality:
+            if "Audio Only" not in options.quality:
                 self.cleanup_temp_files(output_path)
 
             # Process subtitles & auto-translate to Arabic if requested
-            if self.subtitles_var.get() and output_path.lower().endswith(('.mkv', '.mp4')):
+            if options.subtitles and output_path.lower().endswith(('.mkv', '.mp4')):
                 video_file = output_path
                 base_no_ext = os.path.splitext(video_file)[0]
 
@@ -1407,11 +2529,11 @@ class YouTubeDownloaderApp(ctk.CTk):
 
                 # Auto-translate to Arabic if requested and no native Arabic
                 target_ar_srt = f"{base_no_ext}.ar.srt"
-                if ("Arabic" in self.sub_lang_var.get()) and not ar_subs and en_subs:
+                if ("Arabic" in options.sub_lang) and not ar_subs and en_subs:
                     if self.cancel_event.is_set():
                         raise CancelDownloadException("Download cancelled by user.")
                     self.log_message(f"Auto-translating subtitles to Arabic for {title}...")
-                    self.update_video_status(key, "⚙️", "white", extra="Translating")
+                    self.update_video_status(key, 'translating')
 
                     if translate_srt_file(en_subs[0], target_ar_srt, target='ar'):
                         self.log_message(f"✅ Arabic subtitles created: {os.path.basename(target_ar_srt)}")
@@ -1423,21 +2545,21 @@ class YouTubeDownloaderApp(ctk.CTk):
                             pass
                     else:
                         self.log_message(f"⚠️ Arabic translation failed for {title}.")
-                if "Arabic" in self.sub_lang_var.get() and not ar_subs:
+                if "Arabic" in options.sub_lang and not ar_subs:
                     self.log_message(f"⚠️ No Arabic subtitles available for {title} (no Arabic or English captions found).")
 
                 # Embed subtitles into the video container
-                if self.embed_subtitles_var.get() and "Audio Only" not in quality:
+                if options.embed_subtitles and "Audio Only" not in options.quality:
                     tracks = []
                     if ar_subs:
                         tracks.append((ar_subs[0], 'ara', 'Arabic (ترجمة عربية)'))
-                    if "Arabic Only" not in self.sub_lang_var.get() and en_subs:
+                    if "Arabic Only" not in options.sub_lang and en_subs:
                         tracks.append((en_subs[0], 'eng', 'English (Original)'))
 
                     if tracks:
                         if self.cancel_event.is_set():
                             raise CancelDownloadException("Download cancelled by user.")
-                        self.update_video_status(key, "⚙️", "white", extra="Embedding")
+                        self.update_video_status(key, 'embedding')
                         if embed_subtitles_to_video(video_file, tracks):
                             self.log_message(f"✅ Subtitles embedded into: {os.path.basename(video_file)}")
                             # Tracks now live inside the video, so drop only this video's sidecar subtitle files
@@ -1449,16 +2571,18 @@ class YouTubeDownloaderApp(ctk.CTk):
                         else:
                             self.log_message(f"⚠️ Failed to embed subtitles for {title}; keeping separate subtitle files.")
 
-            self.update_video_status(key, "✅", "#2fa572")
+            with self.dl_cond:
+                self.completed_keys.add(key)
+            self.update_video_status(key, 'done')
             return 'ok'
         except CancelDownloadException:
-            self.update_video_status(key, "❌", "#d35b58")
+            self.update_video_status(key, 'cancelled')
             self.log_message(f"Cancelled: {title}")
             return 'cancelled'
         except Exception as e:
             err_msg = str(e)
             self.log_message(f"Error downloading {title}: {err_msg}")
-            self.update_video_status(key, "❌", "#d35b58")
+            self.update_video_status(key, 'failed')
             if (isinstance(e, OSError) and e.errno == errno.ENOSPC) or is_disk_full_error(err_msg):
                 return 'disk_full'
             return 'failed'
@@ -1467,20 +2591,13 @@ class YouTubeDownloaderApp(ctk.CTk):
         def _reset():
             with self.dl_cond:
                 downloading = self.is_downloading
-                cancelling = downloading and self.cancel_event.is_set()
                 disk_full_done = not downloading and self.disk_full_aborted
                 cancelled_done = not downloading and self.cancel_event.is_set() and not self.disk_full_aborted
-            self.fetch_btn.configure(state="normal")
-            can_download = bool(self.fetched_entries) and not cancelling
-            self.download_btn.configure(
-                state="normal" if can_download else "disabled",
-                text="2. Add to Queue" if downloading else "2. Download Selected",
-            )
-            self.cancel_btn.configure(state="normal" if downloading and not cancelling else "disabled")
+            self.update_action_buttons()
             if disk_full_done:
-                self.video_info_label.configure(text="Stopped: Disk is full")
+                self.status_label.configure(text="Stopped: Disk is full")
             elif cancelled_done:
-                self.video_info_label.configure(text="Cancelled")
+                self.status_label.configure(text="Cancelled")
         self.after(0, _reset)
 
 
