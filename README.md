@@ -4,7 +4,7 @@ A free Windows desktop app that downloads YouTube videos and playlists, with Ara
 
 English | [العربية](README.ar.md)
 
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![Windows](https://img.shields.io/badge/Platform-Windows-0078D6)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![Windows](https://img.shields.io/badge/Platform-Windows-0078D6) [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 ![Main window while downloading a playlist](docs/images/main-window.png)
 
@@ -119,3 +119,7 @@ The tests use a local server, not YouTube. They need FFmpeg and a desktop sessio
 ## Legal
 
 This app is not affiliated with or endorsed by YouTube or Google. Download only content you own or have permission to download, and follow YouTube's Terms of Service and local copyright law.
+
+## License
+
+Released under the [MIT License](LICENSE).

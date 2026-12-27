@@ -10,7 +10,7 @@
 
 <div dir="ltr">
 
-![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![Windows](https://img.shields.io/badge/Platform-Windows-0078D6)
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![Windows](https://img.shields.io/badge/Platform-Windows-0078D6) [![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
 </div>
 
@@ -169,5 +169,9 @@ python -m pytest tests -q
 ## إشعار قانوني
 
 لا يرتبط هذا التطبيق بشركة YouTube أو Google وليس مدعوماً من أيٍّ منهما. حمّل فقط المحتوى الذي تملكه أو تملك إذناً بتحميله، والتزم بشروط خدمة YouTube وقوانين حقوق النشر المحلية.
+
+## الترخيص
+
+هذا المشروع متاح بموجب [رخصة MIT](LICENSE).
 
 </div>
