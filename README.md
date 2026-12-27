@@ -1,53 +1,121 @@
-# YouTube Playlist Downloader 🚀
+# YouTube Playlist Downloader
 
-برنامج متطور وحديث لتحميل قوائم التشغيل (Playlists) والفيديوهات من يوتيوب بسهولة، مع واجهة مستخدم بسيطة بعمود واحد توفر تحكماً كاملاً في كل خطوة.
+A free Windows desktop app that downloads YouTube videos and playlists, with Arabic and English subtitles.
 
-## ✨ المميزات (Features)
-* **نسخة جاهزة للتشغيل مباشرة (.exe):** ملف تنفيذي مستقل يعمل بدون الحاجة لتثبيت بايثون.
-* **واجهة بسيطة بعمود واحد:** تصميم داكن مريح للعين يجمع الرابط والخيارات وقائمة الفيديوهات في عمود واحد، مع نافذة مستقلة للإعدادات (`Settings`) وسجل النشاط.
-* **التحميل الانتقائي (Selective Download):** تحميل بيانات القائمة تلقائياً فور لصق الرابط، ثم تحديد الفيديوهات المطلوبة فقط لتحميلها باستخدام مربعات التحديد (Checkboxes).
-* **أعلى جودة (1080p & Audio (MP3)):** دعم لتحميل الفيديوهات بأعلى جودة متوفرة، بالإضافة لخيار تحميل الصوت فقط (MP3).
-* **دعم شامل للترجمة (Subtitles):** 
-  - إمكانية تحميل الترجمة المرفوعة يدوياً والترجمة التلقائية (`Use automatic captions when no others exist` في `Settings`).
-  - إمكانية دمج الترجمة مباشرة داخل الفيديو (`Put subtitles inside the video file` في `Settings`) لتظهر كمسار ترجمة يمكنك تشغيله وإيقافه في مشغلات الفيديو كـ VLC.
-  - تحديد اللغات المطلوبة (عربي + إنجليزي، عربي فقط، إنجليزي فقط، أو جميع اللغات).
-* **دعم الصور المصغرة:** دمج الصورة المصغرة (Thumbnail) داخل الفيديو أو المقطع الصوتي.
-* **استكمال التحميل (Resume Capability):** إذا انقطع الإنترنت أو أوقفت التحميل، يمكنك استكماله لاحقاً من نفس النقطة (بدون البدء من الصفر).
-* **الذكاء وحفظ الإعدادات:** يحفظ البرنامج مجلد التحميل المفضل لديك وجودتك المختارة تلقائياً ليوفر وقتك في المرات القادمة.
-* **متابعة دقيقة للتقدم:** يعرض عدد الفيديوهات المكتملة، السرعة (Speed)، وشريط تقدم لكل فيديو أثناء تحميله وللقائمة ككل.
+English | [العربية](README.ar.md)
 
----
+![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB) ![Windows](https://img.shields.io/badge/Platform-Windows-0078D6)
 
-## 💻 طريقة الاستخدام (How to Use)
+![Main window while downloading a playlist](docs/images/main-window.png)
 
-### الخيار الأسهل: تشغيل النسخة التنفيذية (EXE) 🚀
-يمكنك تشغيل البرنامج فوراً بدون تثبيت أي شيء عبر فتح الملف:
-[YouTubeDownloader.exe](file:///e:/YouTube-Playlist-Downloader/YouTubeDownloader.exe)
+## Features
 
-### أو التشغيل عبر بايثون (Python Script):
-1. **تثبيت المكتبات:**
-   ```bash
-   pip install yt-dlp customtkinter
+- Load videos, playlists, or several links at once by pasting them.
+- Choose which videos in a playlist to download.
+- Save video in 1080p, 720p, or 480p, or audio as MP3.
+- Run up to five downloads at the same time, and add more while they run.
+- Cancel and continue later from partly downloaded files.
+- Download subtitles in Arabic, English, or all languages, and embed Arabic and English in the video.
+- Translate English captions to Arabic when a video has no Arabic captions.
+- Skip private and removed videos, and retry failed ones.
+
+## Requirements
+
+- **Windows.** Tested on Windows 11.
+- **Python 3.11 or newer.**
+- **FFmpeg.** Required for every quality, including MP3.
+- **Deno** (recommended). yt-dlp uses it for full YouTube support; without it, some formats may be missing. See the [yt-dlp guide](https://github.com/yt-dlp/yt-dlp/wiki/EJS).
+
+## Installation
+
+1. Install Python, FFmpeg, and Deno:
+
+   ```powershell
+   winget install Python.Python.3.13
+   winget install Gyan.FFmpeg
+   winget install DenoLand.Deno
    ```
-2. **تشغيل البرنامج:**
-   ```bash
+
+2. Open a new terminal so the installed programs are found.
+
+3. Get the code. Without Git, choose **Code > Download ZIP** on GitHub, extract it, and open a terminal in that folder.
+
+   ```powershell
+   git clone https://github.com/FadyASadek/YouTube-Playlist-Downloader.git
+   cd YouTube-Playlist-Downloader
+   ```
+
+4. Install the Python dependencies:
+
+   ```powershell
+   pip install -U "yt-dlp[default]" customtkinter
+   ```
+
+5. Start the app:
+
+   ```powershell
    python youtube_downloader_gui.py
    ```
 
----
+   Or double-click `run.bat`.
 
-## 🛠️ أداة FFmpeg (مهمة لجودة 1080p ودمج الصوت والترجمة)
-أداة FFmpeg تتيح دمج مسارات الفيديو والصوت والترجمة (`Embed CC`).
-لتثبيتها بسهولة:
-```bash
-winget install Gyan.FFmpeg
+## Usage
+
+1. Copy one or more YouTube links and click **Paste**. `Ctrl+V` in the link box also works. The videos load automatically.
+2. Untick the videos you do not want.
+3. Choose **Quality** and **Subtitles**. Click **Change** to pick another folder.
+4. Click **Download**.
+
+**While downloading.** Paste another link and click **Add N videos** to queue it. **Cancel** stops the session; **Download** continues it from the partly downloaded files.
+
+**Quality.** The app checks the first selected video before it starts. If that video does not have the chosen quality, the app stops and lists the qualities it has.
+
+**Files.** Videos are saved as `01 - Title.mkv`, numbered by playlist position, and audio as `.mp3`. A single link saves directly into the chosen folder. When you load several links, or add links to an existing list, each one gets its own subfolder.
+
+## Settings
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| **Download at the same time** | 3 | Number of parallel downloads, from 1 to 5. Applies to the next session. |
+| **Use automatic captions when no others exist** | On | Uses YouTube's automatic captions when a video has no uploaded subtitles. |
+| **Put subtitles inside the video file** | On | Adds Arabic and English as selectable tracks. |
+| **Add the video's picture to the file** | Off | Embeds the thumbnail. |
+
+The **Settings** window also shows the **Activity log**, with the details of every error. Preferences are stored in `settings.json` next to the script.
+
+## Subtitles
+
+Subtitles are **Off** by default. With **Arabic** or **Arabic + English**, a video that has English captions but no Arabic ones is translated automatically.
+
+> **Privacy:** translation sends the subtitle text to Google Translate. The app sends nothing else except its requests to YouTube.
+
+With **All languages**, languages other than Arabic and English stay as `.srt` files next to the video.
+
+## Troubleshooting
+
+| Message or symptom | What to do |
+| --- | --- |
+| `FFmpeg is not installed or not in PATH!` | Run `winget install Gyan.FFmpeg` and restart the app from a new terminal, or put `ffmpeg.exe` next to the script. |
+| `Selected quality not available` | Choose one of the qualities listed in the message. |
+| Downloads start failing, or HTTP 403 | YouTube changes often. Update yt-dlp: `pip install -U "yt-dlp[default]"`. |
+| Some qualities are missing | Install Deno: `winget install DenoLand.Deno`. |
+| `Could not load that link.` | Check that the link is correct and that the video is not private or removed. |
+| `Insufficient disk space to continue.` | Free some space or choose another folder, then click **Download** again. |
+| Anything else | Copy the **Activity log** from **Settings** and [open an issue](https://github.com/FadyASadek/YouTube-Playlist-Downloader/issues). |
+
+## Development
+
+The app is a single file, `youtube_downloader_gui.py`, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter), and FFmpeg.
+
+Run the tests:
+
+```powershell
+pip install pytest
+python -m pytest tests -q
 ```
-*(أو يمكنك ببساطة وضع ملف `ffmpeg.exe` في نفس مجلد البرنامج وسيتعرف عليه تلقائياً!)*
 
----
+The tests use a local server, not YouTube. They need FFmpeg and a desktop session, and they use the clipboard and keyboard focus while running.
 
-## ⚠️ خطوات التحميل
-1. **لصق الرابط:** انسخ رابط فيديو أو قائمة تشغيل من يوتيوب واضغط على `Paste` (أو الصقه مباشرة في حقل `Paste a YouTube link` باستخدام `Ctrl+V` أو الزر الأيمن `Paste` أو اضغط `Enter`). يتم تحميل قائمة الفيديوهات تلقائياً، ويمكنك لصق أكثر من رابط في أسطر منفصلة أو لصق رابط إضافي لإضافته إلى القائمة الحالية.
-2. **اختيار الجودة والترجمة والمجلد:** اختر الجودة من قائمة `Quality` (`1080p` أو `720p` أو `480p` أو `Audio (MP3)`)، واختر لغة الترجمة من `Subtitles` (`Off` أو `Arabic` أو `English` أو `Arabic + English` أو `All languages`). لتغيير مجلد الحفظ اضغط `Change` بجانب `Save to:`، ولخيارات التحميل المتزامن والترجمة التلقائية ودمج الترجمة والصور المصغرة وسجل النشاط اضغط `Settings`.
-3. **التحديد والتحميل:** حدد الفيديوهات المطلوبة (أو استخدم مربع `All` لتحديد الكل وزر `Clear` لمسح القائمة) ثم اضغط `Download`. أثناء التحميل يتحول الزر إلى `Cancel` لإيقاف التحميل، وإذا أضفت فيديوهات جديدة وحددتها أثناء التشغيل سيظهر زر `Add` بجانب `Cancel` لإضافتها إلى قائمة الانتظار، كما يمكنك فتح مجلد التحميل في أي وقت عبر `Open folder`.
+## Legal
 
+This app is not affiliated with or endorsed by YouTube or Google. Download only content you own or have permission to download, and follow YouTube's Terms of Service and local copyright law.
