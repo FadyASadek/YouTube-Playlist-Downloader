@@ -811,10 +811,12 @@ def test_e2e_150_percent_scaling_truncates_titles_and_folder_to_fit(e2e_app, tmp
         en_item = make_video_item(
             0, 1, "http://127.0.0.1/en",
             title="System Design #01 - What Is Distributed System Architecture and Scalability Fundamentals in Modern Cloud Systems",
+            duration=5025,
         )
         ar_item = make_video_item(
             1, 2, "http://127.0.0.1/ar",
             title="شرح تصميم الأنظمة الموزعة وقواعد البيانات العلائقية وغير العلائقية بالتفصيل الكامل للمبتدئين والمحترفين",
+            duration=360000,
         )
         e2e_app.fetched_entries = [en_item, ar_item]
         e2e_app.populate_video_list([en_item, ar_item])
@@ -836,6 +838,12 @@ def test_e2e_150_percent_scaling_truncates_titles_and_folder_to_fit(e2e_app, tmp
         assert ar_text.endswith("...\u200f")
         assert scaled_font.measure(en_text) <= en_lbl.winfo_width()
         assert scaled_font.measure(ar_text) <= ar_lbl.winfo_width()
+        for key in (0, 1):
+            title_w = e2e_app.video_list_labels[key]
+            dur_w = e2e_app.video_list_duration_labels[key]
+            status_w = e2e_app.video_list_status_labels[key]
+            assert title_w.winfo_rootx() + title_w.winfo_width() <= dur_w.winfo_rootx()
+            assert dur_w.winfo_rootx() + dur_w.winfo_width() <= status_w.winfo_rootx()
         assert e2e_app._available_folder_chars() <= 60
     finally:
         ctk.set_widget_scaling(1.0)
@@ -932,3 +940,36 @@ def test_e2e_retry_does_not_redownload_finished_videos(
     assert e2e_app.done_count == 1
     assert e2e_app.failed_videos == []
     assert len([f for f in os.listdir(out_dir) if f.endswith(".mp4")]) == 2
+
+
+def test_e2e_length_column_renders_and_progress_bar_spans_three_columns(e2e_app, tmp_path):
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    items = [
+        make_video_item(0, 1, "http://127.0.0.1/d0", title="No Length", duration=None),
+        make_video_item(1, 2, "http://127.0.0.1/d1", title="Short Clip", duration=65.8),
+        make_video_item(2, 3, "http://127.0.0.1/d2", title="Long Talk", duration=5025),
+    ]
+    e2e_app.fetched_entries = list(items)
+    e2e_app.populate_video_list(items)
+    e2e_app.update_idletasks()
+    e2e_app.update()
+
+    assert e2e_app.video_list_duration_labels[0].cget("text") == ""
+    assert e2e_app.video_list_duration_labels[1].cget("text") == "1:05"
+    assert e2e_app.video_list_duration_labels[2].cget("text") == "1:23:45"
+
+    for key in (0, 1, 2):
+        title_w = e2e_app.video_list_labels[key]
+        dur_w = e2e_app.video_list_duration_labels[key]
+        status_w = e2e_app.video_list_status_labels[key]
+        assert title_w.winfo_rootx() + title_w.winfo_width() <= dur_w.winfo_rootx()
+        assert dur_w.winfo_rootx() + dur_w.winfo_width() <= status_w.winfo_rootx()
+
+    e2e_app.update_video_status(1, "downloading", percent=0.5)
+    e2e_app.update()
+    bar_info = e2e_app.video_list_prog_bars[1].grid_info()
+    assert int(bar_info["column"]) == 1
+    assert int(bar_info["columnspan"]) == 3

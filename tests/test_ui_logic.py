@@ -49,6 +49,40 @@ def test_format_footer_stats(done, total, failed, skipped, speed, downloading, e
     assert gui.format_footer_stats(done, total, failed, skipped, speed, downloading) == expected
 
 
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (0, ""),
+        (0.0, ""),
+        (0.2, ""),
+        (0.999, ""),
+        (1, "0:01"),
+        (1.9, "0:01"),
+        (59, "0:59"),
+        (59.6, "0:59"),
+        (60, "1:00"),
+        (65, "1:05"),
+        (3599, "59:59"),
+        (3599.9, "59:59"),
+        (3600, "1:00:00"),
+        (3661, "1:01:01"),
+        (100 * 3600, "100:00:00"),
+        (100 * 3600 + 5 * 60 + 9, "100:05:09"),
+        (None, ""),
+        (True, ""),
+        (False, ""),
+        ("12", ""),
+        (float("nan"), ""),
+        (float("inf"), ""),
+        (float("-inf"), ""),
+        (-1, ""),
+        (-0.5, ""),
+    ],
+)
+def test_format_duration_formats_whole_seconds_and_rejects_invalid_inputs(seconds, expected):
+    assert gui.format_duration(seconds) == expected
+
+
 def test_update_video_status_disables_done_unchecks_skipped_and_ignores_removed_rows(tmp_path):
     app = make_headless_app(save_dir=tmp_path)
     app.update_video_status = gui.YouTubeDownloaderApp.update_video_status.__get__(app, gui.YouTubeDownloaderApp)

@@ -2,6 +2,7 @@ import os
 import sys
 import errno
 import functools
+import math
 import shutil
 import threading
 import json
@@ -691,6 +692,20 @@ def format_video_status(status, percent=None):
         return f"{clamped}%", color
     return label, color
 
+def format_duration(seconds):
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return ""
+    if not math.isfinite(seconds) or seconds <= 0:
+        return ""
+    total = int(seconds)
+    if total <= 0:
+        return ""
+    minutes, secs = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
 def format_speed(speed):
     if not speed:
         return ""
@@ -754,6 +769,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
         self.video_list_rows = {}
         self.video_list_labels = {}
+        self.video_list_duration_labels = {}
         self.video_list_status_labels = {}
         self.video_list_prog_bars = {}
         self.video_list_titles = {}
@@ -1141,8 +1157,8 @@ class YouTubeDownloaderApp(ctk.CTk):
         except (tk.TclError, AttributeError):
             list_width = 0
         unscaled_list_width = (list_width / scale) if list_width >= 200 else 680.0
-        # Reserve space for checkbox, status column, paddings, and scaled-font rounding
-        return max(140, int(unscaled_list_width - 180))
+        # Reserve space for checkbox, length and status columns, paddings, and scaled-font rounding
+        return max(140, int(unscaled_list_width - 250))
 
     def _format_row_title(self, full_title):
         return truncate_text_to_width(full_title, self._measure_title_width, self._available_title_width())
@@ -1481,6 +1497,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             widget.destroy()
         self.video_list_rows.clear()
         self.video_list_labels.clear()
+        self.video_list_duration_labels.clear()
         self.video_list_status_labels.clear()
         self.video_list_prog_bars.clear()
         self.video_list_titles.clear()
@@ -1693,7 +1710,8 @@ class YouTubeDownloaderApp(ctk.CTk):
             row_frame.grid(row=self._list_grid_row, column=0, sticky="ew", padx=6, pady=1)
             row_frame.grid_propagate(False)
             row_frame.grid_columnconfigure(1, weight=1)
-            row_frame.grid_columnconfigure(2, minsize=96)
+            row_frame.grid_columnconfigure(2, minsize=68)
+            row_frame.grid_columnconfigure(3, minsize=96)
             row_frame.grid_rowconfigure(0, minsize=28)
             row_frame.grid_rowconfigure(1, minsize=6)
             self._list_grid_row += 1
@@ -1720,6 +1738,16 @@ class YouTubeDownloaderApp(ctk.CTk):
             )
             title_lbl.grid(row=0, column=1, sticky="ew", padx=(2, 8))
 
+            duration_lbl = ctk.CTkLabel(
+                row_frame,
+                text=format_duration(item['entry'].get('duration')),
+                anchor="e",
+                width=60,
+                text_color=COLOR_MUTED,
+                font=self._status_font,
+            )
+            duration_lbl.grid(row=0, column=2, sticky="e", padx=(0, 10))
+
             status_text, status_color = format_video_status(current_status)
             status_lbl = ctk.CTkLabel(
                 row_frame,
@@ -1729,11 +1757,12 @@ class YouTubeDownloaderApp(ctk.CTk):
                 text_color=status_color,
                 font=self._status_font,
             )
-            status_lbl.grid(row=0, column=2, sticky="e", padx=(0, 8))
+            status_lbl.grid(row=0, column=3, sticky="e", padx=(0, 8))
 
             self.video_list_rows[key] = row_frame
             self.video_list_checks[key] = chk
             self.video_list_labels[key] = title_lbl
+            self.video_list_duration_labels[key] = duration_lbl
             self.video_list_status_labels[key] = status_lbl
             drawn += 1
 
@@ -1784,7 +1813,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                             fg_color=COLOR_CONTROL,
                             progress_color=COLOR_CONTROL if clamped <= 0.0 else COLOR_ACCENT,
                         )
-                        bar.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(2, 8), pady=(0, 2))
+                        bar.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(2, 8), pady=(0, 2))
                         self.video_list_prog_bars[key] = bar
                     else:
                         bar.configure(progress_color=COLOR_CONTROL if clamped <= 0.0 else COLOR_ACCENT)

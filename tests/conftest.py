@@ -425,6 +425,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
 
     app.video_list_rows = {}
     app.video_list_labels = {}
+    app.video_list_duration_labels = {}
     app.video_list_status_labels = {}
     app.video_list_prog_bars = {}
     app.video_list_titles = {}
@@ -513,11 +514,14 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     return app
 
 
-def make_video_item(key, index, url, title="Test Video", playlist="Test Playlist", subdir=None):
+def make_video_item(key, index, url, title="Test Video", playlist="Test Playlist", subdir=None, duration=None):
+    entry = {"url": url, "title": title}
+    if duration is not None:
+        entry["duration"] = duration
     return {
         "key": key,
         "index": index,
-        "entry": {"url": url, "title": title},
+        "entry": entry,
         "playlist": playlist,
         "subdir": subdir,
     }
