@@ -75,6 +75,181 @@ def test_error_collector_cleans_ansi_blanks_prefix_preserves_order_and_handles_n
     assert collector.errors == ["First real error", "Second real error", "Third error with no stderr"]
 
 
+def test_error_collector_forwards_cleaned_warnings_without_stderr_or_error_classification(monkeypatch):
+    buf = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", buf)
+    seen_warnings = []
+
+    collector = gui.YtdlpErrorCollector(on_warning=seen_warnings.append)
+    collector.warning(None)
+    collector.warning("")
+    collector.warning("   \r\n  ")
+    collector.warning("\x1b[0;33mWARNING:\x1b[0m   ")
+    collector.warning("\r\x1b[0;33mWARNING:\x1b[0m No space left on device\r\n")
+    collector.warning("warning: Private video")
+    collector.warning("HTTP Error 403: Forbidden")
+
+    assert seen_warnings == [
+        "No space left on device",
+        "Private video",
+        "HTTP Error 403: Forbidden",
+    ]
+    assert collector.errors == []
+    assert buf.getvalue() == ""
+    assert gui.classify_download_errors(collector.errors) == (
+        "failed",
+        "Video file was not created (download failed).",
+    )
+
+
+def test_log_ytdlp_warning_deduplicates_across_threads_without_holding_lock(tmp_path):
+    app = make_headless_app(save_dir=tmp_path)
+    lock_held_during_log = []
+
+    def recording_log(msg):
+        # Condition uses an RLock, so probe from a second thread to prove dl_cond is actually unlocked
+        acquired = []
+
+        def probe():
+            got = app.dl_cond.acquire(blocking=False)
+            if got:
+                app.dl_cond.release()
+            acquired.append(got)
+
+        probe_thread = threading.Thread(target=probe, daemon=True)
+        probe_thread.start()
+        probe_thread.join(timeout=5.0)
+        lock_held_during_log.append(not acquired[0])
+        app.logs.append(msg)
+
+    app.log_message = recording_log
+    barrier = threading.Barrier(6, timeout=5.0)
+
+    def emit():
+        barrier.wait()
+        app._log_ytdlp_warning("Shared JS warning")
+
+    threads = [threading.Thread(target=emit, daemon=True) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+
+    assert app.logs == ["yt-dlp warning: Shared JS warning"]
+    assert lock_held_during_log == [False]
+
+
+def test_log_ytdlp_warning_clears_only_on_clear_idle_load_and_new_session(monkeypatch, tmp_path):
+    app = make_headless_app(save_dir=tmp_path)
+    monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
+    app.check_quality_available = lambda opts, entries: True
+
+    app._log_ytdlp_warning("Repeated warning")
+    app._log_ytdlp_warning("Repeated warning")
+    assert app.logs == ["yt-dlp warning: Repeated warning"]
+
+    # clear_list resets warnings so they log again
+    app.clear_list()
+    app._log_ytdlp_warning("Repeated warning")
+    assert app.logs.count("yt-dlp warning: Repeated warning") == 2
+
+    # load_links clears when idle, but does NOT clear while downloading
+    app.fetch_process = lambda *args, **kwargs: None
+
+    class SyncThread:
+        def __init__(self, target, args=(), daemon=True):
+            self._target = target
+            self._args = args
+
+        def start(self):
+            self._target(*self._args)
+
+    monkeypatch.setattr(gui.threading, "Thread", SyncThread)
+    app.load_links(["http://127.0.0.1/first"])
+    app._log_ytdlp_warning("Repeated warning")
+    assert app.logs.count("yt-dlp warning: Repeated warning") == 3
+
+    with app.dl_cond:
+        app.is_downloading = True
+    app.load_links(["http://127.0.0.1/second"])
+    app._log_ytdlp_warning("Repeated warning")
+    assert app.logs.count("yt-dlp warning: Repeated warning") == 3
+
+    # Joining a running session does NOT clear warnings
+    item0 = make_video_item(0, 1, "http://127.0.0.1/v0", title="V0")
+    item1 = make_video_item(1, 2, "http://127.0.0.1/v1", title="V1")
+    app.fetched_entries = [item0, item1]
+    app.video_list_vars = {0: FakeVar(True), 1: FakeVar(True)}
+    app.start_download(specific_entries=[(1, item1)])
+    app._log_ytdlp_warning("Repeated warning")
+    assert app.logs.count("yt-dlp warning: Repeated warning") == 3
+
+    # Starting a NEW session clears warnings so they log again
+    with app.dl_cond:
+        app.is_downloading = False
+        app.job_queue.clear()
+        app.queued_keys.clear()
+    app.download_one = lambda *args, **kwargs: "ok"
+    app.start_download(specific_entries=[(0, item0)])
+    app._log_ytdlp_warning("Repeated warning")
+    assert app.logs.count("yt-dlp warning: Repeated warning") == 4
+
+
+def test_real_ytdlp_warning_reaches_activity_log_and_all_three_uses_set_logger_without_no_warnings(
+    monkeypatch, tmp_path, media_server, sample_media
+):
+    payload = sample_media["mp4_audio_bytes"]
+    # Missing subtitle causes real yt-dlp to emit a real warning during download_one
+    media_server.add_html_video(
+        "/warn-vid", "Warn Video", "/warn-vid.mp4", subtitles=[("en", "/missing-sub.vtt")]
+    )
+    media_server.add_static("/warn-vid.mp4", payload, "video/mp4")
+
+    app = make_headless_app(
+        save_dir=tmp_path, quality="720p (FFmpeg)", subtitles=True, embed_subtitles=False, sub_lang="English Only"
+    )
+    dl_opts = app.get_ydl_opts(app.snapshot_download_options(), str(tmp_path), 1)
+    assert isinstance(dl_opts["logger"], gui.YtdlpErrorCollector)
+    assert "no_warnings" not in dl_opts
+
+    item = make_video_item(0, 1, media_server.url("/warn-vid"), title="Warn Video")
+    outcome = app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
+
+    assert outcome == "ok"
+    warning_logs = [line for line in app.logs if line.startswith("yt-dlp warning: ")]
+    assert warning_logs
+
+    # fetch_process and check_quality_available also set logger without no_warnings
+    seen_opts = []
+
+    class CapturingYDL:
+        def __init__(self, opts):
+            seen_opts.append(dict(opts))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            seen_opts[-1]["logger"].warning(f"WARNING: from {url}")
+            return {"title": "P", "entries": [{"url": url, "title": "V"}], "formats": [{"height": 1080}]}
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", CapturingYDL)
+    app.populate_video_list = lambda items, append=False: None
+    app.fetch_process(["http://127.0.0.1/f1", "http://127.0.0.1/f2"])
+    assert app.check_quality_available(gui.DownloadOptions(quality="720p (FFmpeg)"), [(0, item)]) is True
+
+    assert len(seen_opts) == 3
+    for opts in seen_opts:
+        assert isinstance(opts["logger"], gui.YtdlpErrorCollector)
+        assert "no_warnings" not in opts
+    assert seen_opts[0]["logger"] is not seen_opts[1]["logger"]
+    assert "yt-dlp warning: from http://127.0.0.1/f1" in app.logs
+    assert "yt-dlp warning: from http://127.0.0.1/f2" in app.logs
+
+
 @pytest.mark.parametrize(
     ("errors", "expected_kind", "expected_msg"),
     [

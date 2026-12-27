@@ -440,6 +440,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.workers_enabled = False
     app.job_queue = deque()
     app.queued_keys = set()
+    app.logged_ytdlp_warnings = set()
     app.active_progress = {}
     app.active_speed = {}
     app.failed_videos = []
@@ -497,6 +498,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
         app.status_updates.append((key, status, percent))
 
     app.update_video_status = update_video_status
+    app._show_empty_state = lambda: None
 
     if disable_proxy:
         orig_get_ydl_opts = app.get_ydl_opts

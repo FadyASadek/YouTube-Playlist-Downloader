@@ -385,6 +385,7 @@ def normalize_parallel(value):
 
 ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 ERROR_PREFIX_RE = re.compile(r'^ERROR:\s*', re.IGNORECASE)
+WARNING_PREFIX_RE = re.compile(r'^WARNING:\s*', re.IGNORECASE)
 HTTP_403_RE = re.compile(r'\bhttp\s+error\s+403\b', re.IGNORECASE)
 
 DISK_FULL_PHRASES = (
@@ -450,11 +451,20 @@ def classify_download_errors(errors, fallback="Video file was not created (downl
         return 'http_403', user_message
     return 'failed', user_message
 
-class YtdlpErrorCollector:
-    """Per-download yt-dlp logger that collects cleaned errors and mirrors them to stderr."""
+def _clean_ytdlp_message(msg, prefix_re):
+    if msg is None:
+        return ""
+    cleaned = ANSI_ESCAPE_RE.sub('', str(msg).replace('\r', '')).strip()
+    if not cleaned:
+        return ""
+    return prefix_re.sub('', cleaned).strip()
 
-    def __init__(self):
+class YtdlpErrorCollector:
+    """Per-operation yt-dlp logger that collects cleaned errors and forwards cleaned warnings."""
+
+    def __init__(self, on_warning=None):
         self.errors = []
+        self._on_warning = on_warning
 
     def debug(self, msg):
         pass
@@ -463,15 +473,12 @@ class YtdlpErrorCollector:
         pass
 
     def warning(self, msg):
-        pass
+        cleaned = _clean_ytdlp_message(msg, WARNING_PREFIX_RE)
+        if cleaned and self._on_warning is not None:
+            self._on_warning(cleaned)
 
     def error(self, msg):
-        if msg is None:
-            return
-        cleaned = ANSI_ESCAPE_RE.sub('', str(msg).replace('\r', '')).strip()
-        if not cleaned:
-            return
-        cleaned = ERROR_PREFIX_RE.sub('', cleaned).strip()
+        cleaned = _clean_ytdlp_message(msg, ERROR_PREFIX_RE)
         if not cleaned:
             return
         self.errors.append(cleaned)
@@ -763,6 +770,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.workers_enabled = False
         self.job_queue = deque()
         self.queued_keys = set()
+        self.logged_ytdlp_warnings = set()
         self.active_progress = {}
         self.active_speed = {}
         self.failed_videos = []
@@ -1497,6 +1505,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.completed_keys.clear()
             self.skipped_keys.clear()
             self.queued_keys.clear()
+            self.logged_ytdlp_warnings.clear()
             self.failed_videos = []
             self.skipped_videos = []
 
@@ -1612,6 +1621,13 @@ class YouTubeDownloaderApp(ctk.CTk):
             except tk.TclError:
                 pass
         self.after(0, _log)
+
+    def _log_ytdlp_warning(self, text):
+        with self.dl_cond:
+            if text in self.logged_ytdlp_warnings:
+                return
+            self.logged_ytdlp_warnings.add(text)
+        self.log_message(f"yt-dlp warning: {text}")
 
     def populate_video_list(self, items, append=False):
         if not append:
@@ -1808,6 +1824,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             if not downloading:
                 self.cancel_event.clear()
                 self.disk_full_aborted = False
+                self.logged_ytdlp_warnings.clear()
 
         if cancelling:
             self._set_link_feedback("Wait for cancellation to finish before adding links.")
@@ -1857,9 +1874,9 @@ class YouTubeDownloaderApp(ctk.CTk):
                 ydl_opts_info = {
                     'extract_flat': 'in_playlist',
                     'quiet': True,
-                    'no_warnings': True,
                     'color': 'no_color',
                     'socket_timeout': SOCKET_TIMEOUT,
+                    'logger': YtdlpErrorCollector(on_warning=self._log_ytdlp_warning),
                     **js_runtime_ydl_opts(),
                 }
                 try:
@@ -1999,6 +2016,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.list_finished = False
                 self.job_queue.clear()
                 self.queued_keys = set()
+                self.logged_ytdlp_warnings.clear()
                 self.active_progress = {}
                 self.active_speed = {}
                 self.failed_videos = []
@@ -2085,8 +2103,8 @@ class YouTubeDownloaderApp(ctk.CTk):
             'ignoreerrors': True,
             'continuedl': True,
             'quiet': True,
-            'no_warnings': True,
             'color': 'no_color',
+            'logger': YtdlpErrorCollector(on_warning=self._log_ytdlp_warning),
             'retries': DOWNLOAD_RETRIES,
             'fragment_retries': FRAGMENT_RETRIES,
             'skip_unavailable_fragments': False,
@@ -2398,10 +2416,10 @@ class YouTubeDownloaderApp(ctk.CTk):
 
         quality_opts = {
             'quiet': True,
-            'no_warnings': True,
             'color': 'no_color',
             'socket_timeout': SOCKET_TIMEOUT,
             'retry_sleep_functions': {'extractor': self.wait_before_retry},
+            'logger': YtdlpErrorCollector(on_warning=self._log_ytdlp_warning),
             **js_runtime_ydl_opts(),
         }
         try:
@@ -2503,12 +2521,11 @@ class YouTubeDownloaderApp(ctk.CTk):
                 raise CancelDownloadException("Download cancelled by user.")
 
             # YoutubeDL mutates its options dict, so every attempt builds fresh options, hooks, and logger
-            error_collector = YtdlpErrorCollector()
             output_paths = []
             ydl_opts = self.get_ydl_opts(options, video_dir, video_index)
+            error_collector = ydl_opts['logger']
             ydl_opts['progress_hooks'] = [self.make_progress_hook(key, '+' in ydl_opts.get('format', ''))]
             ydl_opts['post_hooks'] = [output_paths.append]
-            ydl_opts['logger'] = error_collector
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([video_url])
