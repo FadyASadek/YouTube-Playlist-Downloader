@@ -1043,3 +1043,64 @@ def test_e2e_redownload_flow_replaces_file_in_real_window(
     assert e2e_app.video_list_checks[0].cget("state") == "normal"
     assert e2e_app.redownload_btn.winfo_manager() == ""
     assert [n for n in os.listdir(out_dir) if n.startswith(".rd-")] == []
+
+
+def test_e2e_settings_versions_card_populates_rechecks_ffmpeg_and_fits_min_size(
+    monkeypatch, e2e_app
+):
+    ffmpeg_calls = {"n": 0}
+    ffmpeg_gate = threading.Event()
+
+    def fake_ffmpeg():
+        ffmpeg_calls["n"] += 1
+        ffmpeg_gate.wait(timeout=5.0)
+        return f"9.0.{ffmpeg_calls['n']}"
+
+    monkeypatch.setattr(gui, "detect_ffmpeg_version", fake_ffmpeg)
+    monkeypatch.setattr(
+        gui,
+        "format_js_runtime_status",
+        lambda: "Node 24.14.1, not used: yt-dlp-ejs is not installed",
+    )
+
+    e2e_app.open_settings()
+    win = e2e_app.settings_window
+    win.geometry("+30000+30000")
+    e2e_app.update()
+
+    # Shows "Checking..." while background thread is still running
+    assert e2e_app.version_labels["ffmpeg"].cget("text") == "Checking..."
+
+    ffmpeg_gate.set()
+    assert not _run_until(
+        e2e_app,
+        lambda: e2e_app.version_labels["ffmpeg"].cget("text") == "9.0.1",
+        timeout_ms=5000,
+    )
+    assert e2e_app.version_labels["yt_dlp"].cget("text") == gui.get_ytdlp_version()
+    assert e2e_app.version_labels["js"].cget("text") == "Node 24.14.1, not used: yt-dlp-ejs is not installed"
+
+    # At minimum size (460x580), Activity log and Close button remain visible inside the window
+    win.geometry("460x580+30000+30000")
+    e2e_app.update_idletasks()
+    e2e_app.update()
+    log_box = e2e_app.settings_log_box
+    close_btn = e2e_app.settings_close_btn
+    assert log_box.winfo_height() >= 60
+    close_bottom = (close_btn.winfo_rooty() - win.winfo_rooty()) + close_btn.winfo_height()
+    assert close_bottom <= win.winfo_height()
+
+    # Closing and reopening Settings checks FFmpeg again
+    e2e_app.close_settings()
+    e2e_app.update()
+    e2e_app.open_settings()
+    win.geometry("+30000+30000")
+    assert not _run_until(
+        e2e_app,
+        lambda: e2e_app.version_labels["ffmpeg"].cget("text") == "9.0.2",
+        timeout_ms=5000,
+    )
+    assert ffmpeg_calls["n"] == 2
+
+    e2e_app.close_settings()
+    e2e_app.update()

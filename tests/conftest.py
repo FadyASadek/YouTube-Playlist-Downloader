@@ -405,7 +405,10 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.settings_window = None
     app._settings_open = False
     app.settings_log_box = None
+    app.settings_close_btn = None
     app._settings_log_lines = 0
+    app.version_labels = {}
+    app._versions_token = 0
     app.fetched_entries = []
     app.loaded_urls = set()
     app.list_finished = False

@@ -65,6 +65,10 @@ def ensure_ffmpeg_in_path():
 ensure_ffmpeg_in_path()
 
 JS_RUNTIME_ORDER = ('deno', 'node', 'bun')
+JS_RUNTIME_DISPLAY_NAMES = {'deno': 'Deno', 'node': 'Node', 'bun': 'Bun'}
+FFMPEG_VERSION_TIMEOUT = 5
+FFMPEG_VERSION_RE = re.compile(r'^\s*ffmpeg\s+version\s+(\S+)', re.IGNORECASE)
+FFMPEG_GYAN_SUFFIX_RE = re.compile(r'-(?:full|essentials|shared)_build.*$', re.IGNORECASE)
 _js_runtime_lock = threading.Lock()
 
 def _get_js_runtime_registry():
@@ -113,6 +117,69 @@ def js_runtime_ydl_opts():
     if runtime_info.name == 'deno':
         return {}
     return {'js_runtimes': {runtime_info.name: {'path': runtime_info.path}}}
+
+def get_ytdlp_version():
+    version_mod = getattr(yt_dlp, 'version', None)
+    return getattr(version_mod, '__version__', None) or "Unknown"
+
+def parse_ffmpeg_version(output):
+    if not isinstance(output, str):
+        return None
+    lines = output.strip().splitlines()
+    if not lines:
+        return None
+    match = FFMPEG_VERSION_RE.match(lines[0])
+    if not match:
+        return None
+    version = FFMPEG_GYAN_SUFFIX_RE.sub('', match.group(1)).strip()
+    return version or None
+
+def detect_ffmpeg_version():
+    if not ensure_ffmpeg_in_path():
+        return "Not found"
+    try:
+        res = subprocess.run(
+            ['ffmpeg', '-version'],
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=FFMPEG_VERSION_TIMEOUT,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+    except subprocess.TimeoutExpired:
+        return "Timed out"
+    except OSError:
+        return "Not found"
+    if res.returncode != 0:
+        return "Unknown"
+    return parse_ffmpeg_version(res.stdout) or "Unknown"
+
+def _format_min_version(min_version):
+    if not isinstance(min_version, (tuple, list)) or not min_version:
+        return None
+    if not all(isinstance(part, int) and not isinstance(part, bool) for part in min_version):
+        return None
+    parts = list(min_version)
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return '.'.join(str(part) for part in parts)
+
+def format_js_runtime_status():
+    runtime_info = detect_js_runtime()
+    if runtime_info is None:
+        return "Not found"
+    display_name = JS_RUNTIME_DISPLAY_NAMES.get(runtime_info.name, runtime_info.name.capitalize())
+    version_text = runtime_info.version if runtime_info.version and runtime_info.version != 'unknown' else ""
+    label = f"{display_name} {version_text}".strip()
+    if not runtime_info.supported:
+        runtime_cls = _get_js_runtime_registry().get(runtime_info.name)
+        min_text = _format_min_version(getattr(runtime_cls, 'MIN_SUPPORTED_VERSION', None))
+        reason = f"needs version {min_text} or newer" if min_text else "too old"
+        return f"{label}, not used: {reason}"
+    if not _has_yt_dlp_ejs():
+        return f"{label}, not used: yt-dlp-ejs is not installed"
+    return label
 
 # Side files yt-dlp downloads besides the video/audio streams
 AUX_FILE_EXTS = {'.srt', '.vtt', '.json3', '.srv1', '.srv2', '.srv3', '.ttml', '.ass', '.lrc'}
@@ -765,7 +832,10 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.settings_window = None
         self._settings_open = False
         self.settings_log_box = None
+        self.settings_close_btn = None
         self._settings_log_lines = 0
+        self.version_labels = {}
+        self._versions_token = 0
 
         self.fetched_entries = []
         self.loaded_urls = set()
@@ -1224,12 +1294,12 @@ class YouTubeDownloaderApp(ctk.CTk):
         if self.settings_window is None or not self.settings_window.winfo_exists():
             win = ctk.CTkToplevel(self)
             win.title("Settings")
-            win.geometry("500x520")
-            win.minsize(440, 420)
+            win.geometry("520x640")
+            win.minsize(460, 580)
             win.configure(fg_color=COLOR_BG)
             win.protocol("WM_DELETE_WINDOW", self.close_settings)
             win.grid_columnconfigure(0, weight=1)
-            win.grid_rowconfigure(2, weight=1)
+            win.grid_rowconfigure(3, weight=1)
 
             font_body = self._ui_font(13)
             font_small = self._ui_font(11)
@@ -1303,34 +1373,103 @@ class YouTubeDownloaderApp(ctk.CTk):
                 command=self.save_settings,
             ).grid(row=4, column=0, sticky="w", padx=16, pady=(6, 14))
 
+            versions_card = ctk.CTkFrame(
+                win, fg_color=COLOR_SURFACE, border_width=1, border_color=COLOR_BORDER, corner_radius=10
+            )
+            versions_card.grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 12))
+            versions_card.grid_columnconfigure(1, weight=1)
+
+            ctk.CTkLabel(
+                versions_card, text="Versions", text_color=COLOR_TEXT,
+                font=self._ui_font(14, weight="bold"), anchor="w"
+            ).grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(12, 8))
+
+            self.version_labels = {}
+            version_rows = (
+                ('yt_dlp', "yt-dlp"),
+                ('ffmpeg', "FFmpeg"),
+                ('js', "JavaScript"),
+            )
+            for row_idx, (field_key, label_text) in enumerate(version_rows, start=1):
+                bottom_pad = 10 if row_idx == len(version_rows) else 4
+                ctk.CTkLabel(
+                    versions_card, text=label_text, text_color=COLOR_MUTED,
+                    font=font_body, anchor="w", width=84, height=20
+                ).grid(row=row_idx, column=0, sticky="nw", padx=(16, 10), pady=(0, bottom_pad))
+                val_lbl = ctk.CTkLabel(
+                    versions_card,
+                    text="Checking...",
+                    text_color=COLOR_TEXT,
+                    font=font_body,
+                    anchor="w",
+                    justify="left",
+                    height=20,
+                    wraplength=280,
+                )
+                val_lbl.grid(row=row_idx, column=1, sticky="ew", padx=(0, 16), pady=(0, bottom_pad))
+                self.version_labels[field_key] = val_lbl
+
             ctk.CTkLabel(
                 win, text="Activity log", text_color=COLOR_TEXT,
                 font=self._ui_font(13, weight="bold"), anchor="w"
-            ).grid(row=1, column=0, sticky="ew", padx=20, pady=(4, 4))
+            ).grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 4))
 
             self.settings_log_box = ctk.CTkTextbox(
-                win, state="disabled", wrap="word",
+                win, height=80, state="disabled", wrap="word",
                 fg_color=COLOR_SURFACE, border_width=1, border_color=COLOR_BORDER,
                 text_color=COLOR_MUTED, font=self._ui_font(12)
             )
-            self.settings_log_box.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 12))
+            self.settings_log_box.grid(row=3, column=0, sticky="nsew", padx=20, pady=(0, 12))
 
             footer = ctk.CTkFrame(win, fg_color="transparent")
-            footer.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 16))
-            ctk.CTkButton(
+            footer.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 16))
+            self.settings_close_btn = ctk.CTkButton(
                 footer, text="Close", width=96,
                 fg_color=COLOR_CONTROL, hover_color=COLOR_CONTROL_HOVER, text_color=COLOR_TEXT,
                 font=font_body, command=self.close_settings,
-            ).pack(side="right")
+            )
+            self.settings_close_btn.pack(side="right")
 
             self.settings_window = win
 
         self.parallel_display_var.set(normalize_parallel(self.parallel_var.get()))
         self._render_log_buffer()
+        self._refresh_settings_versions()
         self._settings_open = True
         self.settings_window.deiconify()
         self.settings_window.lift()
         self.settings_window.focus_force()
+
+    def _refresh_settings_versions(self):
+        self._versions_token += 1
+        token = self._versions_token
+        ffmpeg_lbl = self.version_labels.get('ffmpeg')
+        if ffmpeg_lbl is not None:
+            ffmpeg_lbl.configure(text="Checking...")
+
+        def _gather():
+            ytdlp_ver = get_ytdlp_version()
+            ffmpeg_ver = detect_ffmpeg_version()
+            js_ver = format_js_runtime_status()
+
+            def _apply():
+                if token != self._versions_token or self.settings_window is None:
+                    return
+                try:
+                    if not self.settings_window.winfo_exists():
+                        return
+                    self.version_labels['yt_dlp'].configure(text=ytdlp_ver)
+                    self.version_labels['ffmpeg'].configure(text=ffmpeg_ver)
+                    self.version_labels['js'].configure(text=js_ver)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            try:
+                self.after(0, _apply)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_gather, daemon=True).start()
 
     def close_settings(self):
         self._settings_open = False

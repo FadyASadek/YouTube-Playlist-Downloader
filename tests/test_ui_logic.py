@@ -1198,3 +1198,212 @@ def _write_file(path, data):
     with open(path, "wb") as f:
         f.write(data)
     return path
+
+
+@pytest.mark.parametrize(
+    ("raw_output", "expected"),
+    [
+        ("ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright (c) 2000-2026", "9.0.2"),
+        ("ffmpeg version 7.1-essentials_build-www.gyan.dev Copyright (c) 2000-2024", "7.1"),
+        ("ffmpeg version 8.0-shared_build-www.gyan.dev Copyright (c) 2000-2025", "8.0"),
+        ("ffmpeg version 2026-01-15-git-abc1234-full_build-www.gyan.dev Copyright", "2026-01-15-git-abc1234"),
+        ("ffmpeg version N-118234-g1234567890 Copyright (c) 2000-2025\nbuilt with gcc", "N-118234-g1234567890"),
+        ("ffmpeg version 6.1.1 Copyright (c) 2000-2023", "6.1.1"),
+        ("ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023", "6.1.1-3ubuntu5"),
+        ("ffmpeg version -full_build-www.gyan.dev Copyright", None),
+        ("totally unrelated garbage", None),
+        ("", None),
+        ("   \n  ", None),
+        (None, None),
+    ],
+)
+def test_parse_ffmpeg_version_handles_gyan_git_plain_and_garbage(raw_output, expected):
+    assert gui.parse_ffmpeg_version(raw_output) == expected
+
+
+def test_detect_ffmpeg_version_handles_missing_hanging_garbage_and_passes_flags(monkeypatch):
+    import subprocess
+    from types import SimpleNamespace
+
+    # 1) Missing FFmpeg does not invoke subprocess
+    called = []
+    monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: False)
+    monkeypatch.setattr(gui.subprocess, "run", lambda *a, **kw: called.append((a, kw)))
+    assert gui.detect_ffmpeg_version() == "Not found"
+    assert called == []
+
+    # 2) Valid FFmpeg checks CREATE_NO_WINDOW and 5s timeout
+    monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
+    seen_kwargs = {}
+
+    def fake_ok(cmd, **kwargs):
+        seen_kwargs.update(kwargs)
+        return SimpleNamespace(returncode=0, stdout="ffmpeg version 9.0.2-full_build-www.gyan.dev Copyright")
+
+    monkeypatch.setattr(gui.subprocess, "run", fake_ok)
+    assert gui.detect_ffmpeg_version() == "9.0.2"
+    assert seen_kwargs["timeout"] == gui.FFMPEG_VERSION_TIMEOUT == 5
+    assert seen_kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    # 3) Hanging FFmpeg times out cleanly
+    def fake_hang(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(gui.subprocess, "run", fake_hang)
+    assert gui.detect_ffmpeg_version() == "Timed out"
+
+    # 4) Broken executable / OSError
+    def fake_oserror(cmd, **kwargs):
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(gui.subprocess, "run", fake_oserror)
+    assert gui.detect_ffmpeg_version() == "Not found"
+
+    # 5) Garbage stdout or non-zero returncode
+    monkeypatch.setattr(
+        gui.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="nonsense")
+    )
+    assert gui.detect_ffmpeg_version() == "Unknown"
+    monkeypatch.setattr(
+        gui.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1, stdout="ffmpeg version 9.0.2")
+    )
+    assert gui.detect_ffmpeg_version() == "Unknown"
+
+
+def test_detect_ffmpeg_version_decodes_odd_bytes_with_utf8_replace(monkeypatch):
+    import subprocess
+    import sys
+
+    real_run = subprocess.run
+    seen_kwargs = {}
+    # Bytes invalid in both UTF-8 and Windows-1252/1256 must not raise UnicodeDecodeError
+    emit_script = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'ffmpeg version 9.0.2-full_build-www.gyan.dev \\x81\\x8d\\xff\\xfe\\n')"
+    )
+
+    def run_odd_bytes(_cmd, **kwargs):
+        seen_kwargs.update(kwargs)
+        return real_run([sys.executable, "-c", emit_script], **kwargs)
+
+    monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
+    monkeypatch.setattr(gui.subprocess, "run", run_odd_bytes)
+
+    assert gui.detect_ffmpeg_version() == "9.0.2"
+    assert seen_kwargs["encoding"] == "utf-8"
+    assert seen_kwargs["errors"] == "replace"
+
+
+@pytest.mark.parametrize(
+    ("runtime_info", "min_version", "ejs_installed", "expected_text"),
+    [
+        (None, None, True, "Not found"),
+        (None, None, False, "Not found"),
+        (("deno", "2.5.0", True), (2, 3, 0), True, "Deno 2.5.0"),
+        (("deno", "2.5.0", True), (2, 3, 0), False, "Deno 2.5.0, not used: yt-dlp-ejs is not installed"),
+        (("node", "24.14.1", True), (22, 0, 0), True, "Node 24.14.1"),
+        (("node", "24.14.1", True), (22, 0, 0), False, "Node 24.14.1, not used: yt-dlp-ejs is not installed"),
+        (("bun", "1.2.11", True), (1, 2, 11), True, "Bun 1.2.11"),
+        (("bun", "1.2.11", True), (1, 2, 11), False, "Bun 1.2.11, not used: yt-dlp-ejs is not installed"),
+        (("node", "20.11.0", False), (22, 0, 0), True, "Node 20.11.0, not used: needs version 22 or newer"),
+        (("node", "20.11.0", False), (22, 0, 0), False, "Node 20.11.0, not used: needs version 22 or newer"),
+        (("deno", "1.9.0", False), (2, 3, 0), True, "Deno 1.9.0, not used: needs version 2.3 or newer"),
+        (("bun", "1.1.0", False), (1, 2, 11), True, "Bun 1.1.0, not used: needs version 1.2.11 or newer"),
+        (("node", "18.0.0", False), None, True, "Node 18.0.0, not used: too old"),
+    ],
+)
+def test_format_js_runtime_status_covers_every_usable_and_unusable_case(
+    monkeypatch, runtime_info, min_version, ejs_installed, expected_text
+):
+    import yt_dlp
+    from yt_dlp.utils._jsruntime import JsRuntimeInfo
+
+    registry = {}
+    if runtime_info is not None:
+        name, version, supported = runtime_info
+        info_obj = JsRuntimeInfo(name, rf"C:\{name}.exe", version, (0,), supported=supported)
+
+        class FakeRuntime:
+            def __init__(self, path=None):
+                pass
+
+            @property
+            def info(self):
+                return info_obj
+
+        if min_version is not None:
+            FakeRuntime.MIN_SUPPORTED_VERSION = min_version
+        registry[name] = FakeRuntime
+
+    monkeypatch.setattr(yt_dlp.globals.supported_js_runtimes, "value", registry)
+    monkeypatch.setattr(yt_dlp.dependencies, "yt_dlp_ejs", object() if ejs_installed else None)
+    gui._probe_js_runtime.cache_clear()
+    try:
+        assert gui.format_js_runtime_status() == expected_text
+    finally:
+        gui._probe_js_runtime.cache_clear()
+
+
+@pytest.mark.parametrize("failure_mode", ["after_tcl_error", "after_runtime_error", "destroyed_window"])
+def test_refresh_settings_versions_handles_destroyed_window_and_app_without_errors(
+    monkeypatch, tmp_path, failure_mode
+):
+    import tkinter as tk
+
+    app = make_headless_app(save_dir=tmp_path)
+    app.version_labels = {
+        "yt_dlp": FakeWidget(text="Checking..."),
+        "ffmpeg": FakeWidget(text="Checking..."),
+        "js": FakeWidget(text="Checking..."),
+    }
+
+    class FakeWin:
+        def __init__(self, exists):
+            self._exists = exists
+
+        def winfo_exists(self):
+            return self._exists
+
+    app.settings_window = FakeWin(exists=(failure_mode != "destroyed_window"))
+
+    gate = threading.Event()
+    done = threading.Event()
+    uncaught = []
+
+    monkeypatch.setattr(gui, "detect_ffmpeg_version", lambda: (gate.wait(5.0), "9.0.2")[1])
+    monkeypatch.setattr(gui, "format_js_runtime_status", lambda: "Node 24.14.1")
+
+    def fake_after(_delay, fn):
+        try:
+            if failure_mode == "after_tcl_error":
+                raise tk.TclError("application has been destroyed")
+            if failure_mode == "after_runtime_error":
+                raise RuntimeError("main thread is not in main loop")
+            fn()
+        finally:
+            done.set()
+
+    app.after = fake_after
+
+    orig_thread = threading.Thread
+
+    def tracked_thread(target, daemon=True):
+        def wrapped():
+            try:
+                target()
+            except BaseException as exc:
+                uncaught.append(exc)
+            finally:
+                done.set()
+
+        return orig_thread(target=wrapped, daemon=daemon)
+
+    monkeypatch.setattr(gui.threading, "Thread", tracked_thread)
+
+    app._refresh_settings_versions()
+    assert app.version_labels["ffmpeg"].cget("text") == "Checking..."
+    gate.set()
+    assert done.wait(timeout=5.0)
+    assert uncaught == []
+    # When window/app was gone before delivery, labels were not updated
+    assert app.version_labels["ffmpeg"].cget("text") == "Checking..."
