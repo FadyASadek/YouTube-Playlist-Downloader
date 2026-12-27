@@ -94,6 +94,8 @@ Subtitles are **Off** by default. With **Arabic** or **Arabic + English**, a vid
 
 With **All languages**, languages other than Arabic and English stay as `.srt` files next to the video.
 
+With **Audio (MP3)**, subtitles are skipped while **Put subtitles inside the video file** is on; turn it off in **Settings** to save them as separate `.srt` files.
+
 ## Troubleshooting
 
 | Message or symptom | What to do |

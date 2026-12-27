@@ -757,6 +757,9 @@ class DownloadOptions:
     sub_lang: str = "Arabic + English"
     thumbnails: bool = False
 
+def should_skip_subtitles_for_audio(options):
+    return options.subtitles and options.embed_subtitles and "Audio Only" in options.quality
+
 VIDEO_STATUS_STYLES = {
     'waiting': ("Waiting", "#a0a6b0"),
     'downloading': ("Downloading", "#64b5f6"),
@@ -2435,7 +2438,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 'preferredquality': '192',
             }]
 
-        if options.subtitles:
+        if options.subtitles and not should_skip_subtitles_for_audio(options):
             opts['writesubtitles'] = True
             if options.auto_subtitles:
                 opts['writeautomaticsub'] = True
@@ -2972,8 +2975,13 @@ class YouTubeDownloaderApp(ctk.CTk):
             if "Audio Only" not in options.quality:
                 self.cleanup_temp_files(output_path)
 
+            if should_skip_subtitles_for_audio(options):
+                self.log_message(
+                    f"Subtitles skipped for MP3: {title}. "
+                    "To save them as separate files, turn off 'Put subtitles inside the video file' in Settings."
+                )
             # Process subtitles & auto-translate to Arabic if requested
-            if options.subtitles and output_path.lower().endswith(('.mkv', '.mp4')):
+            elif options.subtitles and output_path.lower().endswith(('.mkv', '.mp4')):
                 video_file = output_path
                 base_no_ext = os.path.splitext(video_file)[0]
 

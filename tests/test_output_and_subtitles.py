@@ -320,6 +320,7 @@ def test_audio_only_conversion_succeeds_for_audio_and_fails_when_mp3_conversion_
     mp3s = [f for f in os.listdir(ok_dir) if f.endswith(".mp3")]
     assert len(mp3s) == 1
     assert (ok_dir / mp3s[0]).stat().st_size > 0
+    assert not any("Subtitles skipped for MP3" in line for line in app.logs)
 
     assert app.download_one(1, fail_item, str(fail_dir), app.snapshot_download_options()) == "failed"
     assert [f for f in os.listdir(fail_dir) if f.endswith(".mp3")] == []
@@ -1125,3 +1126,266 @@ def test_redownload_joins_running_session_and_replaces_earlier_finished_file(
     assert media_server.request_count("/join-v0.mp4") == 2
     assert app.redownload_keys == set()
     assert _staging_dirs_in(dl_dir) == []
+
+
+BRACKETED_ARABIC_TITLE = "[1] ترتيل سفر المزامير بالكامل ｜ الجزء الأول"
+SUBTITLE_KEYS = ("writesubtitles", "writeautomaticsub", "subtitleslangs", "subtitlesformat")
+
+
+def _expected_skip_log(title):
+    return (
+        f"Subtitles skipped for MP3: {title}. "
+        "To save them as separate files, turn off 'Put subtitles inside the video file' in Settings."
+    )
+
+
+def _has_subtitle_convertor(opts):
+    return any(pp.get("key") == "FFmpegSubtitlesConvertor" for pp in opts.get("postprocessors", []))
+
+
+@pytest.mark.parametrize(
+    "sub_lang",
+    [lang for _, (enabled, lang) in gui.SUBTITLE_OPTIONS if enabled],
+)
+@pytest.mark.parametrize("auto_subtitles", [False, True])
+def test_audio_only_ydl_opts_omit_subtitles_only_when_embed_is_on(tmp_path, sub_lang, auto_subtitles):
+    # Regression (2026-12-27): leftover .srt files next to an MP3 when embed_subtitles is on.
+    app = make_headless_app(disable_proxy=False)
+
+    mp3_embed_on = app.get_ydl_opts(
+        gui.DownloadOptions(
+            quality="Audio Only (MP3)",
+            subtitles=True,
+            auto_subtitles=auto_subtitles,
+            embed_subtitles=True,
+            sub_lang=sub_lang,
+        ),
+        str(tmp_path),
+        1,
+    )
+    for key in SUBTITLE_KEYS:
+        assert key not in mp3_embed_on
+    assert not _has_subtitle_convertor(mp3_embed_on)
+    assert any(pp.get("key") == "FFmpegExtractAudio" for pp in mp3_embed_on["postprocessors"])
+
+    mp3_subs_off = app.get_ydl_opts(
+        gui.DownloadOptions(
+            quality="Audio Only (MP3)",
+            subtitles=False,
+            auto_subtitles=auto_subtitles,
+            embed_subtitles=True,
+            sub_lang=sub_lang,
+        ),
+        str(tmp_path),
+        1,
+    )
+    for key in SUBTITLE_KEYS:
+        assert key not in mp3_subs_off
+    assert not _has_subtitle_convertor(mp3_subs_off)
+
+    mp3_embed_off = app.get_ydl_opts(
+        gui.DownloadOptions(
+            quality="Audio Only (MP3)",
+            subtitles=True,
+            auto_subtitles=auto_subtitles,
+            embed_subtitles=False,
+            sub_lang=sub_lang,
+        ),
+        str(tmp_path),
+        1,
+    )
+    assert mp3_embed_off["writesubtitles"] is True
+    assert ("writeautomaticsub" in mp3_embed_off) is auto_subtitles
+    assert "subtitleslangs" in mp3_embed_off
+    assert mp3_embed_off["subtitlesformat"] == "srt/best"
+    assert _has_subtitle_convertor(mp3_embed_off)
+
+    video_embed_on = app.get_ydl_opts(
+        gui.DownloadOptions(
+            quality="720p (FFmpeg)",
+            subtitles=True,
+            auto_subtitles=auto_subtitles,
+            embed_subtitles=True,
+            sub_lang=sub_lang,
+        ),
+        str(tmp_path),
+        1,
+    )
+    assert video_embed_on["writesubtitles"] is True
+    assert ("writeautomaticsub" in video_embed_on) is auto_subtitles
+    assert video_embed_on["subtitleslangs"] == mp3_embed_off["subtitleslangs"]
+    assert video_embed_on["subtitlesformat"] == "srt/best"
+    assert _has_subtitle_convertor(video_embed_on)
+
+
+def test_audio_only_with_embed_skips_subtitles_and_requests_zero_subtitle_urls(
+    tmp_path, media_server, sample_media
+):
+    vtt_ar = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nالمزمور\n".encode("utf-8")
+    media_server.add_html_video(
+        "/psalms-embed",
+        BRACKETED_ARABIC_TITLE,
+        "/psalms-embed.mp4",
+        subtitles=[("ar", "/psalms-ar.vtt"), ("ar-orig", "/psalms-ar-orig.vtt")],
+    )
+    media_server.add_static("/psalms-embed.mp4", sample_media["mp4_audio_bytes"], "video/mp4")
+    media_server.add_static("/psalms-ar.vtt", vtt_ar, "text/vtt; charset=utf-8")
+    media_server.add_static("/psalms-ar-orig.vtt", vtt_ar, "text/vtt; charset=utf-8")
+
+    dl_dir = tmp_path / "mp3_embed"
+    app = make_headless_app(
+        save_dir=dl_dir,
+        quality="Audio Only (MP3)",
+        subtitles=True,
+        embed_subtitles=True,
+        sub_lang="Arabic Only",
+    )
+    item = make_video_item(0, 1, media_server.url("/psalms-embed"), title=BRACKETED_ARABIC_TITLE)
+
+    assert app.download_one(0, item, str(dl_dir), app.snapshot_download_options()) == "ok"
+    files = os.listdir(dl_dir)
+    assert len(files) == 1
+    assert files[0].endswith(".mp3")
+    assert BRACKETED_ARABIC_TITLE in files[0]
+    assert (dl_dir / files[0]).stat().st_size > 0
+    assert media_server.request_count("/psalms-ar.vtt") == 0
+    assert media_server.request_count("/psalms-ar-orig.vtt") == 0
+    assert app.logs.count(_expected_skip_log(BRACKETED_ARABIC_TITLE)) == 1
+
+
+def test_audio_only_with_embed_leaves_existing_subtitle_files_untouched(
+    tmp_path, media_server, sample_media
+):
+    vtt_ar = b"WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nNew subtitle\n"
+    media_server.add_html_video(
+        "/psalms-existing",
+        BRACKETED_ARABIC_TITLE,
+        "/psalms-existing.mp4",
+        subtitles=[("ar", "/psalms-existing-ar.vtt")],
+    )
+    media_server.add_static("/psalms-existing.mp4", sample_media["mp4_audio_bytes"], "video/mp4")
+    media_server.add_static("/psalms-existing-ar.vtt", vtt_ar, "text/vtt; charset=utf-8")
+
+    dl_dir = tmp_path / "existing_subs"
+    dl_dir.mkdir()
+    unrelated_sub = dl_dir / "01 - User Notes.ar.srt"
+    unrelated_bytes = b"1\n00:00:00,000 --> 00:00:01,000\nKeep unrelated subtitle\n"
+    unrelated_sub.write_bytes(unrelated_bytes)
+
+    same_base_sub = dl_dir / f"01 - {BRACKETED_ARABIC_TITLE}.ar.srt"
+    same_base_bytes = b"1\n00:00:00,000 --> 00:00:01,000\nKeep preexisting subtitle\n"
+    same_base_sub.write_bytes(same_base_bytes)
+
+    app = make_headless_app(
+        save_dir=dl_dir,
+        quality="Audio Only (MP3)",
+        subtitles=True,
+        embed_subtitles=True,
+        sub_lang="Arabic Only",
+    )
+    item = make_video_item(0, 1, media_server.url("/psalms-existing"), title=BRACKETED_ARABIC_TITLE)
+
+    assert app.download_one(0, item, str(dl_dir), app.snapshot_download_options()) == "ok"
+    assert len([f for f in os.listdir(dl_dir) if f.endswith(".mp3")]) == 1
+    assert media_server.request_count("/psalms-existing-ar.vtt") == 0
+    assert unrelated_sub.read_bytes() == unrelated_bytes
+    assert same_base_sub.read_bytes() == same_base_bytes
+
+
+def test_audio_only_without_embed_downloads_and_keeps_srt_files(
+    tmp_path, media_server, sample_media
+):
+    vtt_ar = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nالمزمور الأول\n".encode("utf-8")
+    vtt_orig = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nالنص الأصلي\n".encode("utf-8")
+    media_server.add_html_video(
+        "/psalms-separate",
+        BRACKETED_ARABIC_TITLE,
+        "/psalms-separate.mp4",
+        subtitles=[("ar", "/sep-ar.vtt"), ("ar-orig", "/sep-ar-orig.vtt")],
+    )
+    media_server.add_static("/psalms-separate.mp4", sample_media["mp4_audio_bytes"], "video/mp4")
+    media_server.add_static("/sep-ar.vtt", vtt_ar, "text/vtt; charset=utf-8")
+    media_server.add_static("/sep-ar-orig.vtt", vtt_orig, "text/vtt; charset=utf-8")
+
+    dl_dir = tmp_path / "mp3_separate"
+    app = make_headless_app(
+        save_dir=dl_dir,
+        quality="Audio Only (MP3)",
+        subtitles=True,
+        embed_subtitles=False,
+        sub_lang="Arabic Only",
+    )
+    item = make_video_item(0, 1, media_server.url("/psalms-separate"), title=BRACKETED_ARABIC_TITLE)
+
+    assert app.download_one(0, item, str(dl_dir), app.snapshot_download_options()) == "ok"
+    files = os.listdir(dl_dir)
+    mp3s = [f for f in files if f.endswith(".mp3")]
+    srts = sorted(f for f in files if f.endswith(".srt"))
+    assert len(mp3s) == 1
+    assert any(f.endswith(".ar.srt") for f in srts)
+    assert any(f.endswith(".ar-orig.srt") for f in srts)
+    ar_srt = next(dl_dir / f for f in srts if f.endswith(".ar.srt"))
+    ar_orig_srt = next(dl_dir / f for f in srts if f.endswith(".ar-orig.srt"))
+    assert "المزمور الأول" in ar_srt.read_text(encoding="utf-8")
+    assert "النص الأصلي" in ar_orig_srt.read_text(encoding="utf-8")
+    assert media_server.request_count("/sep-ar.vtt") >= 1
+    assert media_server.request_count("/sep-ar-orig.vtt") >= 1
+    assert not any("Subtitles skipped for MP3" in line for line in app.logs)
+
+
+def test_video_quality_with_embed_still_requests_subtitles_and_cleans_sidecars(
+    tmp_path, media_server, sample_media
+):
+    vtt_ar = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nترجمة مضمنة\n".encode("utf-8")
+    media_server.add_html_video(
+        "/psalms-video",
+        BRACKETED_ARABIC_TITLE,
+        "/psalms-video.mp4",
+        subtitles=[("ar", "/vid-ar.vtt")],
+    )
+    media_server.add_static("/psalms-video.mp4", sample_media["mp4_audio_bytes"], "video/mp4")
+    media_server.add_static("/vid-ar.vtt", vtt_ar, "text/vtt; charset=utf-8")
+
+    dl_dir = tmp_path / "video_embed"
+    app = make_headless_app(
+        save_dir=dl_dir,
+        quality="720p (FFmpeg)",
+        subtitles=True,
+        embed_subtitles=True,
+        sub_lang="Arabic Only",
+    )
+    item = make_video_item(0, 1, media_server.url("/psalms-video"), title=BRACKETED_ARABIC_TITLE)
+
+    assert app.download_one(0, item, str(dl_dir), app.snapshot_download_options()) == "ok"
+    assert media_server.request_count("/vid-ar.vtt") >= 1
+    assert [f for f in os.listdir(dl_dir) if f.endswith((".srt", ".vtt"))] == []
+    video_file = next(dl_dir / f for f in os.listdir(dl_dir) if f.endswith((".mp4", ".mkv")))
+    sub_text = _extract_subtitle_text(video_file, tmp_path / "ext_psalms")
+    assert sub_text is not None and "ترجمة مضمنة" in sub_text
+    assert not any("Subtitles skipped for MP3" in line for line in app.logs)
+
+
+def test_cleanup_and_find_subtitle_files_handle_bracketed_arabic_title(tmp_path):
+    base = f"01 - {BRACKETED_ARABIC_TITLE}"
+    video = tmp_path / f"{base}.mkv"
+    video.write_bytes(b"video")
+
+    ar_sub = tmp_path / f"{base}.ar.srt"
+    ar_orig_sub = tmp_path / f"{base}.ar-orig.srt"
+    decoy_sub = tmp_path / f"{base} 2.ar.srt"
+    unrelated_sub = tmp_path / "01 - Other.ar.srt"
+    own_temp = tmp_path / f"{base}.f137.mp4.part"
+    other_temp = tmp_path / "01 - Other.f137.mp4.part"
+    for p in (ar_sub, ar_orig_sub, decoy_sub, unrelated_sub, own_temp, other_temp):
+        p.write_text("data", encoding="utf-8")
+
+    assert gui.find_subtitle_files(str(video), "ar") == [str(ar_sub), str(ar_orig_sub)]
+
+    app = make_headless_app(save_dir=tmp_path)
+    app.cleanup_temp_files(str(video))
+    assert not own_temp.exists()
+    assert other_temp.exists()
+    assert ar_sub.exists()
+    assert ar_orig_sub.exists()
+    assert decoy_sub.exists()
+    assert unrelated_sub.exists()

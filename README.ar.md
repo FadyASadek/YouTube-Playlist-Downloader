@@ -136,6 +136,8 @@ python youtube_downloader_gui.py
 
 عند اختيار **All languages**، تبقى اللغات الأخرى غير العربية والإنجليزية ملفات <span dir="ltr">`.srt`</span> بجانب الفيديو.
 
+عند اختيار **Audio (MP3)**، تُتخطى الترجمة ما دام خيار **Put subtitles inside the video file** مفعّلاً؛ عطّله من **Settings** لحفظها ملفات <span dir="ltr">`.srt`</span> منفصلة.
+
 ## استكشاف الأخطاء وإصلاحها
 
 | الرسالة أو العَرَض | الحل |
