@@ -1,6 +1,7 @@
 import os
 import sys
 import errno
+import functools
 import shutil
 import threading
 import json
@@ -59,6 +60,56 @@ def ensure_ffmpeg_in_path():
     return False
 
 ensure_ffmpeg_in_path()
+
+JS_RUNTIME_ORDER = ('deno', 'node', 'bun')
+_js_runtime_lock = threading.Lock()
+
+def _get_js_runtime_registry():
+    globals_mod = getattr(yt_dlp, 'globals', None)
+    indirect = getattr(globals_mod, 'supported_js_runtimes', None)
+    registry = getattr(indirect, 'value', None)
+    return registry if isinstance(registry, dict) else {}
+
+def _has_yt_dlp_ejs():
+    deps = getattr(yt_dlp, 'dependencies', None)
+    return getattr(deps, 'yt_dlp_ejs', None) is not None
+
+@functools.lru_cache(maxsize=1)
+def _probe_js_runtime():
+    registry = _get_js_runtime_registry()
+    first_unsupported = None
+    for name in JS_RUNTIME_ORDER:
+        runtime_cls = registry.get(name)
+        if runtime_cls is None:
+            continue
+        try:
+            runtime_info = runtime_cls(path=None).info
+        except (OSError, AttributeError, TypeError, ValueError):
+            continue
+        if runtime_info is None:
+            continue
+        if runtime_info.supported:
+            return runtime_info
+        if first_unsupported is None:
+            first_unsupported = runtime_info
+    return first_unsupported
+
+def detect_js_runtime():
+    """Return the first supported JS runtime (deno, node, bun), or the first unsupported one found."""
+    with _js_runtime_lock:
+        return _probe_js_runtime()
+
+def js_runtime_ydl_opts():
+    """Return fresh yt-dlp js_runtimes options matching runtime support and yt-dlp-ejs availability."""
+    runtime_info = detect_js_runtime()
+    if runtime_info is None or not runtime_info.supported:
+        return {}
+    if not _has_yt_dlp_ejs():
+        # yt-dlp enables Deno by default; disable it explicitly when yt-dlp-ejs is missing
+        return {'js_runtimes': {}} if runtime_info.name == 'deno' else {}
+    if runtime_info.name == 'deno':
+        return {}
+    return {'js_runtimes': {runtime_info.name: {'path': runtime_info.path}}}
 
 # Side files yt-dlp downloads besides the video/audio streams
 AUX_FILE_EXTS = {'.srt', '.vtt', '.json3', '.srv1', '.srv2', '.srv3', '.ttml', '.ass', '.lrc'}
@@ -1792,12 +1843,6 @@ class YouTubeDownloaderApp(ctk.CTk):
         ).start()
 
     def fetch_process(self, urls, append=False, token=None, existing_entries=None):
-        ydl_opts_info = {
-            'extract_flat': 'in_playlist',
-            'quiet': True,
-            'no_warnings': True,
-            'socket_timeout': SOCKET_TIMEOUT,
-        }
         existing = list(existing_entries) if existing_entries is not None else (list(self.fetched_entries) if append else [])
         # With several URLs (or when adding to an existing list) each playlist gets its own subfolder;
         # a single URL saves directly into the chosen folder
@@ -1809,8 +1854,16 @@ class YouTubeDownloaderApp(ctk.CTk):
         try:
             for url_num, url in enumerate(urls, start=1):
                 self.log_message(f"Loading ({url_num}/{len(urls)}): {url}")
+                ydl_opts_info = {
+                    'extract_flat': 'in_playlist',
+                    'quiet': True,
+                    'no_warnings': True,
+                    'color': 'no_color',
+                    'socket_timeout': SOCKET_TIMEOUT,
+                    **js_runtime_ydl_opts(),
+                }
                 try:
-                    with yt_dlp.YoutubeDL(dict(ydl_opts_info)) as ydl:
+                    with yt_dlp.YoutubeDL(ydl_opts_info) as ydl:
                         info = ydl.extract_info(url, download=False)
                 except Exception as e:
                     self.log_message(f"Error loading {url}: {str(e)}")
@@ -2043,6 +2096,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 'fragment': self.wait_before_retry,
                 'extractor': self.wait_before_retry,
             },
+            **js_runtime_ydl_opts(),
         }
 
         if "1080p" in quality:
@@ -2345,8 +2399,10 @@ class YouTubeDownloaderApp(ctk.CTk):
         quality_opts = {
             'quiet': True,
             'no_warnings': True,
+            'color': 'no_color',
             'socket_timeout': SOCKET_TIMEOUT,
             'retry_sleep_functions': {'extractor': self.wait_before_retry},
+            **js_runtime_ydl_opts(),
         }
         try:
             with yt_dlp.YoutubeDL(quality_opts) as ydl:

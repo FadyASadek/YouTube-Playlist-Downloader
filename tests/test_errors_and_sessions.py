@@ -5,6 +5,7 @@ import sys
 import threading
 import pytest
 import yt_dlp
+from yt_dlp.utils._jsruntime import JsRuntimeInfo
 
 import youtube_downloader_gui as gui
 from conftest import FakeVar, FakeWidget, make_headless_app, make_video_item
@@ -114,6 +115,270 @@ def test_classify_download_errors_precedence_and_first_message(errors, expected_
     kind, msg = gui.classify_download_errors(errors)
     assert kind == expected_kind
     assert msg == expected_msg
+
+
+def _make_fake_runtime_cls(info_obj, call_counter=None):
+    class FakeJsRuntime:
+        def __init__(self, path=None):
+            self._path = path
+
+        @property
+        def info(self):
+            if call_counter is not None:
+                call_counter["n"] += 1
+            return info_obj
+
+    return FakeJsRuntime
+
+
+def _patch_js_runtime_env(monkeypatch, runtime_infos, ejs_installed=True):
+    registry = {
+        name: _make_fake_runtime_cls(info_obj)
+        for name, info_obj in runtime_infos.items()
+    }
+    monkeypatch.setattr(yt_dlp.globals.supported_js_runtimes, "value", registry)
+    monkeypatch.setattr(yt_dlp.dependencies, "yt_dlp_ejs", object() if ejs_installed else None)
+    gui._probe_js_runtime.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _clear_js_runtime_cache_around_test():
+    gui._probe_js_runtime.cache_clear()
+    yield
+    gui._probe_js_runtime.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("runtimes", "expected_name", "expected_supported"),
+    [
+        (
+            {
+                "deno": JsRuntimeInfo("deno", r"C:\deno.exe", "2.5.0", (2, 5, 0), supported=True),
+                "node": JsRuntimeInfo("node", r"C:\node.exe", "24.14.1", (24, 14, 1), supported=True),
+                "bun": JsRuntimeInfo("bun", r"C:\bun.exe", "1.3.0", (1, 3, 0), supported=True),
+            },
+            "deno",
+            True,
+        ),
+        (
+            {
+                "deno": JsRuntimeInfo("deno", r"C:\deno.exe", "1.9.0", (1, 9, 0), supported=False),
+                "node": JsRuntimeInfo("node", r"C:\node.exe", "24.14.1", (24, 14, 1), supported=True),
+                "bun": JsRuntimeInfo("bun", r"C:\bun.exe", "1.3.0", (1, 3, 0), supported=True),
+            },
+            "node",
+            True,
+        ),
+        (
+            {
+                "deno": None,
+                "node": None,
+                "bun": JsRuntimeInfo("bun", r"C:\bun.exe", "1.2.11", (1, 2, 11), supported=True),
+            },
+            "bun",
+            True,
+        ),
+        (
+            {
+                "deno": JsRuntimeInfo("deno", r"C:\deno.exe", "1.8.0", (1, 8, 0), supported=False),
+                "node": JsRuntimeInfo("node", r"C:\node.exe", "20.11.0", (20, 11, 0), supported=False),
+                "bun": JsRuntimeInfo("bun", r"C:\bun.exe", "1.2.11", (1, 2, 11), supported=True),
+            },
+            "bun",
+            True,
+        ),
+        (
+            {
+                "deno": None,
+                "node": JsRuntimeInfo("node", r"C:\node.exe", "20.11.0", (20, 11, 0), supported=False),
+                "bun": None,
+            },
+            "node",
+            False,
+        ),
+        (
+            {
+                "deno": JsRuntimeInfo("deno", r"C:\deno.exe", "1.8.0", (1, 8, 0), supported=False),
+                "node": JsRuntimeInfo("node", r"C:\node.exe", "20.11.0", (20, 11, 0), supported=False),
+                "bun": None,
+            },
+            "deno",
+            False,
+        ),
+        (
+            {
+                "deno": None,
+                "node": None,
+                "bun": None,
+                "quickjs": JsRuntimeInfo("quickjs", r"C:\qjs.exe", "2024", (2024,), supported=True),
+            },
+            None,
+            None,
+        ),
+    ],
+)
+def test_detect_js_runtime_selects_first_supported_or_first_unsupported(
+    monkeypatch, runtimes, expected_name, expected_supported
+):
+    _patch_js_runtime_env(monkeypatch, runtimes)
+
+    found = gui.detect_js_runtime()
+
+    if expected_name is None:
+        assert found is None
+    else:
+        assert found is not None
+        assert found.name == expected_name
+        assert found.supported is expected_supported
+
+
+def test_detect_js_runtime_caches_probe_and_tolerates_missing_registry(monkeypatch):
+    calls = {"n": 0}
+    node_info = JsRuntimeInfo("node", r"C:\node.exe", "24.14.1", (24, 14, 1), supported=True)
+    registry = {
+        "deno": _make_fake_runtime_cls(None, calls),
+        "node": _make_fake_runtime_cls(node_info, calls),
+    }
+    monkeypatch.setattr(yt_dlp.globals.supported_js_runtimes, "value", registry)
+    gui._probe_js_runtime.cache_clear()
+
+    assert gui.detect_js_runtime() == node_info
+    assert gui.detect_js_runtime() == node_info
+    assert calls["n"] == 2
+
+    # Older yt-dlp without supported_js_runtimes registry returns None cleanly
+    monkeypatch.delattr(yt_dlp.globals, "supported_js_runtimes")
+    gui._probe_js_runtime.cache_clear()
+    assert gui.detect_js_runtime() is None
+    assert gui.js_runtime_ydl_opts() == {}
+
+
+@pytest.mark.parametrize(
+    ("runtimes", "ejs_installed", "expected_opts"),
+    [
+        (
+            {"deno": JsRuntimeInfo("deno", r"C:\deno.exe", "2.5.0", (2, 5, 0), supported=True)},
+            True,
+            {},
+        ),
+        (
+            {"node": JsRuntimeInfo("node", r"C:\node.exe", "24.14.1", (24, 14, 1), supported=True)},
+            True,
+            {"js_runtimes": {"node": {"path": r"C:\node.exe"}}},
+        ),
+        (
+            {"bun": JsRuntimeInfo("bun", r"C:\bun.exe", "1.3.0", (1, 3, 0), supported=True)},
+            True,
+            {"js_runtimes": {"bun": {"path": r"C:\bun.exe"}}},
+        ),
+        (
+            {"node": JsRuntimeInfo("node", r"C:\node.exe", "24.14.1", (24, 14, 1), supported=True)},
+            False,
+            {},
+        ),
+        (
+            {"bun": JsRuntimeInfo("bun", r"C:\bun.exe", "1.3.0", (1, 3, 0), supported=True)},
+            False,
+            {},
+        ),
+        (
+            {"node": JsRuntimeInfo("node", r"C:\node.exe", "20.11.0", (20, 11, 0), supported=False)},
+            True,
+            {},
+        ),
+        ({}, True, {}),
+    ],
+)
+def test_js_runtime_ydl_opts_respects_support_and_ejs_and_returns_fresh_dicts(
+    monkeypatch, runtimes, ejs_installed, expected_opts
+):
+    _patch_js_runtime_env(monkeypatch, runtimes, ejs_installed=ejs_installed)
+
+    first = gui.js_runtime_ydl_opts()
+    assert first == expected_opts
+    assert "remote_components" not in first
+
+    if "js_runtimes" in first:
+        first["js_runtimes"]["mutated"] = {}
+        first["js_runtimes"][next(iter(expected_opts["js_runtimes"]))]["path"] = "corrupted"
+        first["extra"] = True
+
+    second = gui.js_runtime_ydl_opts()
+    assert second == expected_opts
+    assert second is not first
+
+
+def test_deno_without_ejs_explicitly_disables_js_runtimes(monkeypatch):
+    deno_supported = JsRuntimeInfo("deno", r"C:\deno.exe", "2.5.0", (2, 5, 0), supported=True)
+    _patch_js_runtime_env(monkeypatch, {"deno": deno_supported}, ejs_installed=False)
+
+    first = gui.js_runtime_ydl_opts()
+    assert first == {"js_runtimes": {}}
+    first["js_runtimes"]["mutated"] = {}
+    second = gui.js_runtime_ydl_opts()
+    assert second == {"js_runtimes": {}}
+    assert second is not first
+
+    # Real YoutubeDL respects {'js_runtimes': {}} instead of falling back to default Deno
+    with yt_dlp.YoutubeDL({"quiet": True, **second}) as ydl:
+        assert ydl.params["js_runtimes"] == {}
+
+    # Unsupported Deno or no runtime without ejs still returns {}
+    deno_old = JsRuntimeInfo("deno", r"C:\deno.exe", "1.9.0", (1, 9, 0), supported=False)
+    _patch_js_runtime_env(monkeypatch, {"deno": deno_old}, ejs_installed=False)
+    assert gui.js_runtime_ydl_opts() == {}
+
+    _patch_js_runtime_env(monkeypatch, {}, ejs_installed=False)
+    assert gui.js_runtime_ydl_opts() == {}
+
+
+def test_all_three_ydl_uses_include_js_runtime_opts_and_never_set_remote_components(
+    monkeypatch, tmp_path
+):
+    node_info = JsRuntimeInfo("node", r"C:\Program Files\nodejs\node.exe", "24.14.1", (24, 14, 1), supported=True)
+    _patch_js_runtime_env(monkeypatch, {"node": node_info}, ejs_installed=True)
+
+    app = make_headless_app(save_dir=tmp_path, disable_proxy=False)
+    dl_opts = app.get_ydl_opts(gui.DownloadOptions(quality="720p (FFmpeg)"), str(tmp_path), 1)
+    assert dl_opts["js_runtimes"] == {"node": {"path": node_info.path}}
+    assert dl_opts["color"] == "no_color"
+    assert "remote_components" not in dl_opts
+
+    # Real YoutubeDL accepts the generated js_runtimes shape without error
+    with yt_dlp.YoutubeDL(dict(dl_opts)) as ydl:
+        assert "node" in ydl.params["js_runtimes"]
+
+    seen_opts = []
+
+    class MutatingYDL:
+        def __init__(self, opts):
+            snapshot = dict(opts)
+            if isinstance(snapshot.get("js_runtimes"), dict):
+                snapshot["js_runtimes"] = {k: dict(v) for k, v in snapshot["js_runtimes"].items()}
+            seen_opts.append(snapshot)
+            # Simulate YoutubeDL mutating the passed params dict
+            opts.setdefault("js_runtimes", {})["mutated"] = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"title": "Playlist", "entries": [{"url": url, "title": "V1"}], "formats": [{"height": 1080}]}
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", MutatingYDL)
+    app.populate_video_list = lambda items, append=False: None
+    app.fetch_process(["http://127.0.0.1/p1", "http://127.0.0.1/p2"])
+    entries = [(0, make_video_item(0, 1, "http://127.0.0.1/v1"))]
+    assert app.check_quality_available(gui.DownloadOptions(quality="720p (FFmpeg)"), entries) is True
+
+    assert len(seen_opts) == 3
+    for opts in seen_opts:
+        assert opts["js_runtimes"] == {"node": {"path": node_info.path}}
+        assert opts["color"] == "no_color"
+        assert "remote_components" not in opts
 
 
 def test_get_ydl_opts_disables_color(tmp_path):
