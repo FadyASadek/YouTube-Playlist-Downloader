@@ -434,6 +434,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.row_status = {}
     app.completed_keys = set()
     app.skipped_keys = set()
+    app.redownload_keys = set()
     app.empty_state_label = None
 
     app.dl_cond = threading.Condition()
@@ -470,6 +471,8 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.select_all_var = FakeVar(False)
 
     app.select_all_check = FakeWidget(text="All (0 videos)", state="disabled")
+    app.redownload_btn = FakeWidget(state="normal", text="")
+    app.redownload_btn.visible = False
     app.clear_btn = FakeWidget(state="disabled")
     app.video_list_frame = FakeScrollableFrame()
     app.status_label = FakeWidget(text="Ready")

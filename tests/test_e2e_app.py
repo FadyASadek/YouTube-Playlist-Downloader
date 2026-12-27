@@ -923,7 +923,7 @@ def test_e2e_retry_does_not_redownload_finished_videos(
     assert len(e2e_app.failed_videos) == 1
     assert any(kind == "askyesno" and title == "Retry Failed" for kind, title, _ in isolated_env.calls)
     assert e2e_app.video_list_vars[0].get() is False
-    assert e2e_app.video_list_checks[0].cget("state") == "disabled"
+    assert e2e_app.video_list_checks[0].cget("state") == "normal"
     assert e2e_app.video_list_vars[1].get() is True
     assert e2e_app.main_action_btn.cget("text") == "Download 1 video"
 
@@ -973,3 +973,73 @@ def test_e2e_length_column_renders_and_progress_bar_spans_three_columns(e2e_app,
     bar_info = e2e_app.video_list_prog_bars[1].grid_info()
     assert int(bar_info["column"]) == 1
     assert int(bar_info["columnspan"]) == 3
+
+
+def test_e2e_redownload_flow_replaces_file_in_real_window(
+    e2e_app, tmp_path, media_server, sample_media, isolated_env
+):
+    old_bytes = sample_media["mp4_no_audio_bytes"]
+    new_bytes = sample_media["mp4_audio_bytes"]
+    payload_state = {"data": old_bytes}
+
+    def serve_media(req, _count):
+        body = payload_state["data"]
+        req.send_response(200)
+        req.send_header("Content-Type", "video/mp4")
+        req.send_header("Content-Length", str(len(body)))
+        req.send_header("Connection", "close")
+        req.end_headers()
+        req.wfile.write(body)
+
+    media_server.add_html_video("/e2e-rd", "E2E Redownload", "/e2e-rd.mp4")
+    media_server.add_route("/e2e-rd.mp4", serve_media)
+
+    out_dir = tmp_path / "downloads"
+    out_dir.mkdir()
+    _reset_app(e2e_app, out_dir)
+
+    item = make_video_item(0, 1, media_server.url("/e2e-rd"), title="E2E Redownload", duration=95)
+    e2e_app.fetched_entries = [item]
+    e2e_app.populate_video_list([item])
+    e2e_app.update()
+
+    # Initial download succeeds; done row keeps an enabled, unticked checkbox and hides Download again
+    assert not _run_app_download(e2e_app)
+    mp4s = [out_dir / f for f in os.listdir(out_dir) if f.endswith(".mp4")]
+    assert len(mp4s) == 1
+    out_file = mp4s[0]
+    assert out_file.read_bytes() == old_bytes
+    assert e2e_app.video_list_vars[0].get() is False
+    assert e2e_app.video_list_checks[0].cget("state") == "normal"
+    assert e2e_app.redownload_btn.winfo_manager() == ""
+
+    # Ticking the done row reveals "Download again (1)" while main Download stays disabled
+    e2e_app.video_list_vars[0].set(True)
+    e2e_app.on_row_check_toggle()
+    e2e_app.update()
+    assert e2e_app.redownload_btn.winfo_manager() != ""
+    assert e2e_app.redownload_btn.cget("text") == "Download again (1)"
+    assert e2e_app.main_action_btn.cget("state") == "disabled"
+
+    # Confirming redownload hides button, fetches updated payload, replaces file bytes, cleans staging
+    payload_state["data"] = new_bytes
+    isolated_env.askyesno_return = True
+    e2e_app.redownload_selected()
+    e2e_app.update()
+    assert e2e_app.redownload_btn.winfo_manager() == ""
+    assert not _run_until(
+        e2e_app,
+        lambda: not e2e_app.is_downloading
+        and e2e_app.download_thread is not None
+        and not e2e_app.download_thread.is_alive(),
+        timeout_ms=20000,
+    )
+    e2e_app.update()
+
+    assert out_file.read_bytes() == new_bytes
+    assert media_server.request_count("/e2e-rd.mp4") == 2
+    assert e2e_app.row_status[0] == "done"
+    assert e2e_app.video_list_vars[0].get() is False
+    assert e2e_app.video_list_checks[0].cget("state") == "normal"
+    assert e2e_app.redownload_btn.winfo_manager() == ""
+    assert [n for n in os.listdir(out_dir) if n.startswith(".rd-")] == []

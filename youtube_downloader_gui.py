@@ -2,7 +2,9 @@ import os
 import sys
 import errno
 import functools
+import gc
 import math
+import secrets
 import shutil
 import threading
 import json
@@ -129,6 +131,10 @@ FRAGMENT_RETRIES = 10
 SOCKET_TIMEOUT = 30
 RETRY_MAX_SLEEP = 10
 FORBIDDEN_EXTRA_RETRIES = 2
+REPLACE_MAX_RETRIES = 3
+REPLACE_RETRY_DELAY = 0.25
+STAGING_CLEANUP_RETRIES = 5
+STAGING_CLEANUP_RETRY_DELAY = 0.2
 LOG_MAX_LINES = 1000
 ROW_RENDER_BATCH_SIZE = 5
 ROW_HEIGHT = 38
@@ -578,6 +584,17 @@ def make_folder_name(title):
         name = name[:100].rstrip('. ')
     return name or "Playlist"
 
+def _create_staging_dir(target_dir):
+    # Use os.mkdir instead of tempfile.mkdtemp so Windows inherits the target folder's ACL
+    for _ in range(16):
+        candidate = os.path.join(target_dir, f".rd-{secrets.token_hex(3)}")
+        try:
+            os.mkdir(candidate)
+            return candidate
+        except FileExistsError:
+            continue
+    raise OSError("Could not create a unique redownload staging folder.")
+
 EMBEDDED_SUBTITLE_SUFFIX_RE = re.compile(r'^(?:(?:ar|en)(?:-[\w-]+)?\.)?(srt|vtt)$', re.IGNORECASE)
 
 def _iter_video_sidecars(video_path):
@@ -778,6 +795,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.row_status = {}
         self.completed_keys = set()
         self.skipped_keys = set()
+        self.redownload_keys = set()
         self.empty_state_label = None
 
         # Parallel download queue (shared with worker threads, guarded by dl_cond)
@@ -969,6 +987,21 @@ class YouTubeDownloaderApp(ctk.CTk):
         )
         self.select_all_check.grid(row=0, column=0, sticky="w")
 
+        self.redownload_btn = ctk.CTkButton(
+            list_header,
+            text="",
+            width=140,
+            height=28,
+            fg_color=COLOR_ACCENT,
+            hover_color=COLOR_ACCENT_HOVER,
+            text_color="#ffffff",
+            text_color_disabled=COLOR_MUTED,
+            font=font_small,
+            command=self.redownload_selected,
+        )
+        self.redownload_btn.grid(row=0, column=1, sticky="e", padx=(0, 8))
+        self.redownload_btn.grid_remove()
+
         self.clear_btn = ctk.CTkButton(
             list_header,
             text="Clear",
@@ -982,7 +1015,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             state="disabled",
             command=self.clear_list,
         )
-        self.clear_btn.grid(row=0, column=1, sticky="e")
+        self.clear_btn.grid(row=0, column=2, sticky="e")
 
         ctk.CTkFrame(list_card, height=1, fg_color=COLOR_BORDER).grid(row=1, column=0, sticky="ew")
 
@@ -1465,10 +1498,14 @@ class YouTubeDownloaderApp(ctk.CTk):
             return
         self.load_links(links)
 
+    def _finished_keys_locked(self):
+        """Keys treated as finished by normal selection and download actions. Caller must hold dl_cond."""
+        return (self.completed_keys | self.skipped_keys) - self.redownload_keys
+
     def toggle_select_all(self):
         target = bool(self.select_all_var.get())
         with self.dl_cond:
-            finished = self.completed_keys | self.skipped_keys
+            finished = self._finished_keys_locked()
         for item in self.fetched_entries:
             key = item['key']
             if key in finished:
@@ -1521,6 +1558,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.disk_full_aborted = False
             self.completed_keys.clear()
             self.skipped_keys.clear()
+            self.redownload_keys.clear()
             self.queued_keys.clear()
             self.logged_ytdlp_warnings.clear()
             self.failed_videos = []
@@ -1547,19 +1585,24 @@ class YouTubeDownloaderApp(ctk.CTk):
         with self.dl_cond:
             downloading = self.is_downloading
             cancelling = downloading and self.cancel_event.is_set()
-            finished = self.completed_keys | self.skipped_keys
+            finished = self._finished_keys_locked()
+            redownloadable = (self.completed_keys - self.redownload_keys) - self.skipped_keys
             queued = set(self.queued_keys)
 
         selected_count = 0
         unqueued_selected_count = 0
         selectable_count = 0
+        redownload_selected_count = 0
         for item in self.fetched_entries:
             key = item['key']
+            var = self.video_list_vars.get(key)
+            checked = bool(var is not None and var.get())
             if key in finished:
+                if checked and key in redownloadable:
+                    redownload_selected_count += 1
                 continue
             selectable_count += 1
-            var = self.video_list_vars.get(key)
-            if var is not None and var.get():
+            if checked:
                 selected_count += 1
                 if key not in queued:
                     unqueued_selected_count += 1
@@ -1567,10 +1610,17 @@ class YouTubeDownloaderApp(ctk.CTk):
         state = compute_action_buttons(
             self.is_loading, downloading, cancelling, selected_count, unqueued_selected_count
         )
-        return state, downloading, cancelling, selectable_count, selected_count
+        return state, downloading, cancelling, selectable_count, selected_count, redownload_selected_count
 
     def update_action_buttons(self):
-        state, downloading, cancelling, selectable_count, selected_count = self._compute_current_button_state()
+        (
+            state,
+            downloading,
+            cancelling,
+            selectable_count,
+            selected_count,
+            redownload_selected_count,
+        ) = self._compute_current_button_state()
         total_count = len(self.fetched_entries)
         noun = "video" if total_count == 1 else "videos"
         self.select_all_check.configure(
@@ -1578,6 +1628,14 @@ class YouTubeDownloaderApp(ctk.CTk):
             state="normal" if selectable_count > 0 else "disabled",
         )
         self.select_all_var.set(selectable_count > 0 and selected_count == selectable_count)
+        if redownload_selected_count > 0 and not self.is_loading and not cancelling:
+            self.redownload_btn.configure(
+                text=f"Download again ({redownload_selected_count})",
+                state="normal",
+            )
+            self.redownload_btn.grid()
+        else:
+            self.redownload_btn.grid_remove()
         self.clear_btn.configure(
             state="normal" if (not downloading and not cancelling and (total_count > 0 or self.is_loading)) else "disabled"
         )
@@ -1653,6 +1711,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             with self.dl_cond:
                 self.completed_keys.clear()
                 self.skipped_keys.clear()
+                self.redownload_keys.clear()
             self._list_grid_row = 0
             self._list_last_group = None
             self._render_show_headers = len({(item['playlist'], item['subdir']) for item in items}) > 1
@@ -1724,7 +1783,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 width=24,
                 fg_color=COLOR_ACCENT,
                 hover_color=COLOR_ACCENT_HOVER,
-                state="disabled" if current_status in ('done', 'skipped') else "normal",
+                state="disabled" if current_status == 'skipped' else "normal",
                 command=self.on_row_check_toggle,
             )
             chk.grid(row=0, column=0, sticky="w", padx=(4, 4))
@@ -1793,6 +1852,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 if var is not None and var.get():
                     var.set(False)
                     selection_changed = True
+            if status == 'skipped':
                 chk = self.video_list_checks.get(key)
                 if chk is not None:
                     chk.configure(state="disabled")
@@ -1830,7 +1890,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
     def _has_selected_waiting_rows(self):
         with self.dl_cond:
-            finished = self.completed_keys | self.skipped_keys
+            finished = self._finished_keys_locked()
         for item in self.fetched_entries:
             key = item['key']
             if key in finished:
@@ -1994,74 +2054,54 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.populate_video_list(items, append=append)
         self.update_action_buttons()
 
-    def start_download(self, specific_entries=None):
-        save_dir = self.save_dir.strip() if isinstance(self.save_dir, str) else ""
+    def _init_new_session_locked(self, max_parallel):
+        """Reset per-session download counters for a new session. Caller must hold self.dl_cond."""
+        self.cancel_event.clear()
+        self.is_downloading = True
+        self.workers_enabled = False
+        self.list_finished = False
+        self.job_queue.clear()
+        self.queued_keys = set()
+        self.logged_ytdlp_warnings.clear()
+        self.active_progress = {}
+        self.active_speed = {}
+        self.failed_videos = []
+        self.skipped_videos = []
+        self.disk_full_aborted = False
+        self.total_selected = 0
+        self.done_count = 0
+        self.worker_count = 0
+        self.max_parallel = max_parallel
 
+    def _valid_save_dir(self):
+        save_dir = self.save_dir.strip() if isinstance(self.save_dir, str) else ""
         if not save_dir:
             messagebox.showerror("Error", "Please select a save directory.")
-            return
+            return None
+        return save_dir
 
-        with self.dl_cond:
-            finished_keys = self.completed_keys | self.skipped_keys
-            downloading_now = self.is_downloading
-            queued_now = set(self.queued_keys)
-
-        entries_to_download = []
-        if specific_entries is None:
-            if not self.fetched_entries:
-                return
-
-            for item in self.fetched_entries:
-                key = item['key']
-                var = self.video_list_vars.get(key)
-                if key in finished_keys:
-                    continue
-                # Videos already in the running queue are not added twice
-                if var and var.get() and not (downloading_now and key in queued_now):
-                    entries_to_download.append((key, item))
-
-            if not entries_to_download:
-                return
-        else:
-            entries_to_download = [
-                (key, item) for key, item in specific_entries if key not in finished_keys
-            ]
-            if not entries_to_download:
-                return
-
+    def _start_or_join_session(self, save_dir, prepare_entries_locked):
+        """Start a new session or add to the running one using entries finalized under dl_cond."""
         options = self.snapshot_download_options()
-
-        # A download session is already running: just add to its queue
+        max_parallel = int(normalize_parallel(self.parallel_var.get()))
         with self.dl_cond:
+            if self.is_downloading and self.cancel_event.is_set():
+                return
+            entries_to_download = prepare_entries_locked()
+            if not entries_to_download:
+                return
             if self.is_downloading:
-                if self.cancel_event.is_set():
-                    return
                 self.enqueue_jobs_locked(entries_to_download, save_dir, options)
-                added = True
+                action = 'joined'
             else:
-                self.cancel_event.clear()
-                self.is_downloading = True
-                self.workers_enabled = False
-                self.list_finished = False
-                self.job_queue.clear()
-                self.queued_keys = set()
-                self.logged_ytdlp_warnings.clear()
-                self.active_progress = {}
-                self.active_speed = {}
-                self.failed_videos = []
-                self.skipped_videos = []
-                self.disk_full_aborted = False
-                self.total_selected = 0
-                self.done_count = 0
-                self.worker_count = 0
-                self.max_parallel = int(normalize_parallel(self.parallel_var.get()))
+                self._init_new_session_locked(max_parallel)
                 self.enqueue_jobs_locked(entries_to_download, save_dir, options)
-                added = False
+                action = 'started'
 
         for key, _ in entries_to_download:
             self.update_video_status(key, 'waiting')
 
-        if added:
+        if action == 'joined':
             self.log_message(f"Added {len(entries_to_download)} video(s) to the download queue.")
             self.update_action_buttons()
             self.refresh_progress()
@@ -2070,10 +2110,102 @@ class YouTubeDownloaderApp(ctk.CTk):
         self._set_total_progress(0)
         self.status_label.configure(text="Starting download...")
         self.stats_label.configure(text=format_footer_stats(0, len(entries_to_download)))
+        self.update_action_buttons()
         self.reset_ui()
 
-        self.download_thread = threading.Thread(target=self.download_process, args=(options, entries_to_download), daemon=True)
+        self.download_thread = threading.Thread(
+            target=self.download_process, args=(options, entries_to_download), daemon=True
+        )
         self.download_thread.start()
+
+    def start_download(self, specific_entries=None):
+        save_dir = self._valid_save_dir()
+        if not save_dir:
+            return
+
+        if specific_entries is None:
+            if not self.fetched_entries:
+                return
+            candidates = [
+                (item['key'], item)
+                for item in self.fetched_entries
+                if self.video_list_vars.get(item['key']) is not None
+                and self.video_list_vars[item['key']].get()
+            ]
+            skip_queued = True
+        else:
+            candidates = list(specific_entries)
+            skip_queued = False
+
+        if not candidates:
+            return
+
+        def select_normal_locked():
+            finished_keys = self._finished_keys_locked()
+            return [
+                (key, item)
+                for key, item in candidates
+                if key not in finished_keys
+                and not (skip_queued and self.is_downloading and key in self.queued_keys)
+            ]
+
+        self._start_or_join_session(save_dir, select_normal_locked)
+
+    def redownload_selected(self):
+        if self.is_loading:
+            return
+        if not self._valid_save_dir():
+            return
+
+        load_token = self._load_token
+        with self.dl_cond:
+            if self.is_downloading and self.cancel_event.is_set():
+                return
+            eligible_keys = (self.completed_keys - self.redownload_keys) - self.skipped_keys
+
+        target_keys = [
+            item['key']
+            for item in self.fetched_entries
+            if item['key'] in eligible_keys
+            and self.video_list_vars.get(item['key']) is not None
+            and self.video_list_vars[item['key']].get()
+        ]
+        if not target_keys:
+            return
+
+        count = len(target_keys)
+        noun = "video" if count == 1 else "videos"
+        if not messagebox.askyesno(
+            "Download Again",
+            f"Download {count} finished {noun} again?\n\n"
+            "Each old file is kept until its new copy is ready, then replaced.",
+        ):
+            return
+
+        if self._load_token != load_token or self.is_loading:
+            return
+        save_dir = self._valid_save_dir()
+        if not save_dir:
+            return
+
+        items_by_key = {item['key']: item for item in self.fetched_entries}
+        candidates = [(key, items_by_key[key]) for key in target_keys if key in items_by_key]
+        if not candidates:
+            return
+
+        def select_redownload_locked():
+            ready = [
+                (key, item)
+                for key, item in candidates
+                if key in self.completed_keys
+                and key not in self.skipped_keys
+                and key not in self.redownload_keys
+            ]
+            if ready:
+                self.redownload_keys.update(key for key, _ in ready)
+            return ready
+
+        self._start_or_join_session(save_dir, select_redownload_locked)
 
     def snapshot_download_options(self):
         return DownloadOptions(
@@ -2276,6 +2408,13 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.workers_enabled = False
         self.job_queue.clear()
 
+    def _rollback_queued_redownloads_locked(self):
+        """Drop queued redownloads when a session stops before workers run. Caller must hold self.dl_cond."""
+        restored = [key for key, *_ in self.job_queue if key in self.redownload_keys]
+        for key in restored:
+            self.redownload_keys.discard(key)
+        return restored
+
     def _show_dialog_after_reset(self, show_fn):
         def _run():
             self.update_action_buttons()
@@ -2296,8 +2435,11 @@ class YouTubeDownloaderApp(ctk.CTk):
                        "FFmpeg is required for downloading and merging video+audio streams.\n"
                        "Please install FFmpeg or place ffmpeg.exe next to the program.")
                 with self.dl_cond:
+                    restored_keys = self._rollback_queued_redownloads_locked()
                     self._close_session_locked()
                     session_closed = True
+                for key in restored_keys:
+                    self.update_video_status(key, 'done')
                 self.update_ui_safe(self.status_label, text="Stopped: FFmpeg is missing")
                 self.reset_ui()
                 self._show_dialog_after_reset(lambda: messagebox.showerror("FFmpeg Missing", err))
@@ -2309,9 +2451,12 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             if not quality_ok:
                 with self.dl_cond:
+                    cancelled = self.cancel_event.is_set()
+                    restored_keys = [] if cancelled else self._rollback_queued_redownloads_locked()
                     self._close_session_locked()
                     session_closed = True
-                    cancelled = self.cancel_event.is_set()
+                for key in restored_keys:
+                    self.update_video_status(key, 'done')
                 if pending_quality_error and not cancelled:
                     self.update_ui_safe(self.status_label, text="Selected quality not available")
                 self.reset_ui()
@@ -2580,6 +2725,71 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             return ('failed' if failure_kind == 'http_403' else failure_kind), err_msg
 
+    def _remove_staging_dir(self, staging_dir):
+        """Remove a redownload staging folder, retrying after gc.collect() for open-handle cycles."""
+        for attempt in range(STAGING_CLEANUP_RETRIES + 1):
+            try:
+                shutil.rmtree(staging_dir)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                if attempt >= STAGING_CLEANUP_RETRIES:
+                    self.log_message(f"Could not remove temporary folder: {staging_dir}")
+                    return
+                gc.collect()
+                time.sleep(STAGING_CLEANUP_RETRY_DELAY)
+
+    def _replace_media_file(self, src_path, dst_path):
+        for attempt in range(REPLACE_MAX_RETRIES + 1):
+            if self.cancel_event.is_set():
+                raise CancelDownloadException("Download cancelled by user.")
+            try:
+                os.replace(src_path, dst_path)
+                return
+            except PermissionError:
+                if attempt >= REPLACE_MAX_RETRIES:
+                    raise
+                if self.cancel_event.wait(REPLACE_RETRY_DELAY):
+                    raise CancelDownloadException("Download cancelled by user.")
+
+    def _replace_sidecar_file(self, src_path, dst_path):
+        for attempt in range(REPLACE_MAX_RETRIES + 1):
+            try:
+                os.replace(src_path, dst_path)
+                return
+            except PermissionError:
+                if attempt >= REPLACE_MAX_RETRIES:
+                    raise
+                time.sleep(REPLACE_RETRY_DELAY)
+
+    def _move_staged_outputs(self, staged_media_path, target_dir, title):
+        """Move staged media file first, then valid subtitle sidecars. Returns False if media replace fails."""
+        media_dst = os.path.join(target_dir, os.path.basename(staged_media_path))
+        sidecars = [
+            full_path
+            for _suffix, full_path in _iter_video_sidecars(staged_media_path)
+            if os.path.splitext(full_path)[1].lower() in AUX_FILE_EXTS
+        ]
+        try:
+            self._replace_media_file(staged_media_path, media_dst)
+        except PermissionError:
+            self.log_message(
+                f"Could not replace {os.path.basename(media_dst)} for {title}: "
+                "the old file was kept because it may be open in another program."
+            )
+            return False
+
+        for sidecar_src in sidecars:
+            sidecar_dst = os.path.join(target_dir, os.path.basename(sidecar_src))
+            try:
+                self._replace_sidecar_file(sidecar_src, sidecar_dst)
+            except OSError as exc:
+                self.log_message(
+                    f"Could not move subtitle file {os.path.basename(sidecar_src)} for {title}: {exc}"
+                )
+        return True
+
     def download_one(self, key, item, save_dir, options):
         """Download and post-process one video. Returns 'ok', 'failed', 'unavailable', 'cancelled' or 'disk_full'."""
         entry = item['entry']
@@ -2590,18 +2800,27 @@ class YouTubeDownloaderApp(ctk.CTk):
 
         video_index = item['index']
         title = entry.get('title') or f'Video {video_index}'
+        with self.dl_cond:
+            is_redownload = key in self.redownload_keys
         self.log_message(f"Starting: {title}")
         self.update_video_status(key, 'downloading', percent=0.0)
 
+        staging_dir = None
         try:
             # Each queued playlist downloads into its own subfolder
             video_dir = os.path.join(save_dir, item['subdir']) if item['subdir'] else save_dir
             os.makedirs(video_dir, exist_ok=True)
+            work_dir = video_dir
+            if is_redownload:
+                staging_dir = _create_staging_dir(video_dir)
+                work_dir = staging_dir
 
-            outcome, detail = self._download_media(key, item, video_dir, options)
+            outcome, detail = self._download_media(key, item, work_dir, options)
             if outcome == 'unavailable':
                 with self.dl_cond:
                     self.skipped_keys.add(key)
+                    self.completed_keys.discard(key)
+                    self.redownload_keys.discard(key)
                 self.log_message(f"Skipped (unavailable): {title} — {detail}")
                 self.update_video_status(key, 'skipped')
                 return 'unavailable'
@@ -2645,6 +2864,10 @@ class YouTubeDownloaderApp(ctk.CTk):
                         except Exception:
                             pass
                     else:
+                        if is_redownload:
+                            self.log_message(f"Arabic translation failed for {title}; the old file was kept.")
+                            self.update_video_status(key, 'failed')
+                            return 'failed'
                         self.log_message(f"⚠️ Arabic translation failed for {title}.")
                 if "Arabic" in options.sub_lang and not ar_subs:
                     self.log_message(f"⚠️ No Arabic subtitles available for {title} (no Arabic or English captions found).")
@@ -2670,10 +2893,20 @@ class YouTubeDownloaderApp(ctk.CTk):
                                 except OSError:
                                     pass
                         else:
+                            if is_redownload:
+                                self.log_message(f"Failed to embed subtitles for {title}; the old file was kept.")
+                                self.update_video_status(key, 'failed')
+                                return 'failed'
                             self.log_message(f"⚠️ Failed to embed subtitles for {title}; keeping separate subtitle files.")
+
+            if staging_dir is not None:
+                if not self._move_staged_outputs(output_path, video_dir, title):
+                    self.update_video_status(key, 'failed')
+                    return 'failed'
 
             with self.dl_cond:
                 self.completed_keys.add(key)
+                self.redownload_keys.discard(key)
             self.update_video_status(key, 'done')
             return 'ok'
         except CancelDownloadException:
@@ -2687,6 +2920,9 @@ class YouTubeDownloaderApp(ctk.CTk):
             if (isinstance(e, OSError) and e.errno == errno.ENOSPC) or is_disk_full_error(err_msg):
                 return 'disk_full'
             return 'failed'
+        finally:
+            if staging_dir is not None:
+                self._remove_staging_dir(staging_dir)
 
     def reset_ui(self):
         def _reset():

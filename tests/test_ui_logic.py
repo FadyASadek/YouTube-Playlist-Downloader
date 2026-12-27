@@ -100,7 +100,7 @@ def test_update_video_status_disables_done_unchecks_skipped_and_ignores_removed_
     app.update_video_status(999, "failed")
 
     assert var_done.get() is False
-    assert chk_done.config["state"] == "disabled"
+    assert chk_done.config["state"] == "normal"
     assert var_skip.get() is False
     assert chk_skip.config["state"] == "disabled"
     assert app.row_status[0] == "done"
@@ -196,7 +196,7 @@ def test_done_and_skipped_videos_are_never_redownloaded_on_retry_or_second_sessi
     assert media_server.request_count("/ok-vid.mp4") == 1
     assert media_server.request_count("/flaky-vid.mp4") == 1
     assert app.video_list_vars[0].get() is False
-    assert app.video_list_checks[0].config["state"] == "disabled"
+    assert app.video_list_checks[0].config["state"] == "normal"
     assert app.video_list_vars[2].get() is False
 
     # Select all via header checkbox must NOT re-check done or skipped rows
@@ -897,3 +897,304 @@ def test_fake_entry_insert_respects_index():
     assert entry.get() == "hello!"
     entry.insert("insert", " there")
     assert entry.get() == "hello! there"
+
+
+def test_redownload_button_visibility_and_ignored_by_all_download_add_and_skipped(tmp_path):
+    app = make_headless_app(save_dir=tmp_path)
+    items = [
+        make_video_item(0, 1, "http://127.0.0.1/v0", title="Done One"),
+        make_video_item(1, 2, "http://127.0.0.1/v1", title="Waiting Two"),
+        make_video_item(2, 3, "http://127.0.0.1/v2", title="Skipped Three"),
+    ]
+    app.fetched_entries = list(items)
+    app.video_list_titles = {it["key"]: f"{it['index']:02d} - {it['entry']['title']}" for it in items}
+    app.video_list_vars = {0: FakeVar(False), 1: FakeVar(False), 2: FakeVar(False)}
+    app.video_list_checks = {
+        0: FakeWidget(state="normal"),
+        1: FakeWidget(state="normal"),
+        2: FakeWidget(state="disabled"),
+    }
+    with app.dl_cond:
+        app.completed_keys = {0}
+        app.skipped_keys = {2}
+
+    app.update_action_buttons()
+    assert app.redownload_btn.visible is False
+    assert app.main_action_btn.cget("text") == "Download"
+    assert app.main_action_btn.cget("state") == "disabled"
+
+    # Tick done row 0 and even force skipped row 2 True: only done row 0 counts for Download again
+    app.video_list_vars[0].set(True)
+    app.video_list_vars[2].set(True)
+    app.update_action_buttons()
+    assert app.redownload_btn.visible is True
+    assert app.redownload_btn.cget("text") == "Download again (1)"
+    # Main Download button and Select All still ignore finished rows
+    assert app.main_action_btn.cget("text") == "Download"
+    assert app.main_action_btn.cget("state") == "disabled"
+    assert app.select_all_var.get() is False
+
+    # While downloading, Add button ignores ticked finished rows, while Download again stays visible
+    with app.dl_cond:
+        app.is_downloading = True
+    app.update_action_buttons()
+    assert app.add_action_btn.visible is False
+    assert app.redownload_btn.visible is True
+    assert app.redownload_btn.cget("text") == "Download again (1)"
+
+    # Hidden while cancelling
+    with app.dl_cond:
+        app.cancel_event.set()
+    app.update_action_buttons()
+    assert app.redownload_btn.visible is False
+
+    # Hidden while loading
+    with app.dl_cond:
+        app.is_downloading = False
+        app.cancel_event.clear()
+    app.is_loading = True
+    app.update_action_buttons()
+    assert app.redownload_btn.visible is False
+
+    # Select All leaves done and skipped rows untouched
+    app.is_loading = False
+    app.video_list_vars[0].set(False)
+    app.video_list_vars[2].set(False)
+    app.select_all_var.set(True)
+    app.toggle_select_all()
+    assert app.video_list_vars[0].get() is False
+    assert app.video_list_vars[1].get() is True
+    assert app.video_list_vars[2].get() is False
+
+
+def test_redownload_declined_dialog_and_dialog_races_and_double_click_and_list_reset(
+    monkeypatch, tmp_path, isolated_env
+):
+    app = make_headless_app(save_dir=tmp_path)
+    monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
+    app.check_quality_available = lambda opts, entries: True
+
+    item0 = make_video_item(0, 1, "http://127.0.0.1/v0", title="Done Video")
+    item1 = make_video_item(1, 2, "http://127.0.0.1/v1", title="Skipped Video")
+    app.fetched_entries = [item0, item1]
+    app.video_list_titles = {0: "01 - Done Video", 1: "02 - Skipped Video"}
+    app.video_list_vars = {0: FakeVar(True), 1: FakeVar(True)}
+    with app.dl_cond:
+        app.completed_keys = {0}
+        app.skipped_keys = {1}
+
+    # 1) Declined confirmation changes nothing
+    isolated_env.askyesno_return = False
+    app.redownload_selected()
+    assert app.redownload_keys == set()
+    assert len(app.job_queue) == 0
+    assert app.is_downloading is False
+    assert any(kind == "askyesno" and title == "Download Again" for kind, title, _ in isolated_env.calls)
+
+    # 2) If list changes (_load_token bumps) while confirm dialog is open, Yes does nothing
+    def confirm_after_list_reload(title=None, message=None, *args, **kwargs):
+        app._load_token += 1
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", confirm_after_list_reload)
+    app.redownload_selected()
+    assert app.redownload_keys == set()
+    assert app.is_downloading is False
+
+    # 3) If session enters cancelling while confirm dialog is open, Yes does nothing
+    def confirm_while_cancelling(title=None, message=None, *args, **kwargs):
+        with app.dl_cond:
+            app.is_downloading = True
+            app.cancel_event.set()
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", confirm_while_cancelling)
+    app.redownload_selected()
+    assert app.redownload_keys == set()
+    assert len(app.job_queue) == 0
+    with app.dl_cond:
+        app.is_downloading = False
+        app.cancel_event.clear()
+
+    # 4) Double click while redownload is queued/running does not queue the video twice
+    started = threading.Event()
+    release = threading.Event()
+    download_calls = []
+
+    def blocking_download(key, item, save_dir, options):
+        download_calls.append(key)
+        started.set()
+        release.wait(timeout=5.0)
+        with app.dl_cond:
+            app.completed_keys.add(key)
+            app.redownload_keys.discard(key)
+        return "ok"
+
+    app.download_one = blocking_download
+    confirm_count = {"n": 0}
+
+    def always_yes(title=None, message=None, *args, **kwargs):
+        confirm_count["n"] += 1
+        return True
+
+    monkeypatch.setattr(gui.messagebox, "askyesno", always_yes)
+    app.redownload_selected()
+    assert started.wait(timeout=5.0)
+    assert app.redownload_btn.visible is False
+    # Second click while queued/running is a no-op (does not even prompt or enqueue again)
+    app.redownload_selected()
+    assert confirm_count["n"] == 1
+    assert app.total_selected == 1
+    release.set()
+    app.download_thread.join(timeout=5.0)
+    assert download_calls == [0]
+    assert app.redownload_keys == set()
+
+    # 5) Skipped row alone cannot be redownloaded
+    app.video_list_vars[0].set(False)
+    app.video_list_vars[1].set(True)
+    app.redownload_selected()
+    assert confirm_count["n"] == 1
+
+    # 6) clear_list and replacing list reset pending redownload_keys
+    with app.dl_cond:
+        app.redownload_keys = {0}
+    app.clear_list()
+    assert app.redownload_keys == set()
+
+    with app.dl_cond:
+        app.completed_keys = {0}
+        app.redownload_keys = {0}
+    app.populate_video_list([], append=False)
+    assert app.redownload_keys == set()
+
+
+@pytest.mark.parametrize("stop_reason", ["missing_ffmpeg", "unavailable_quality"])
+def test_download_process_rolls_back_queued_redownloads_on_precheck_stop(
+    monkeypatch, tmp_path, stop_reason
+):
+    app = make_headless_app(save_dir=tmp_path, quality="1080p (FFmpeg)", parallel="1")
+    real_update = gui.YouTubeDownloaderApp.update_video_status.__get__(app, gui.YouTubeDownloaderApp)
+    lock_held_calls = []
+
+    def assert_unlocked():
+        acquired = []
+
+        def probe():
+            got = app.dl_cond.acquire(blocking=False)
+            if got:
+                app.dl_cond.release()
+            acquired.append(got)
+
+        t = threading.Thread(target=probe, daemon=True)
+        t.start()
+        t.join(timeout=5.0)
+        lock_held_calls.append(not acquired[0])
+
+    def checked_update(key, status, percent=None):
+        assert_unlocked()
+        real_update(key, status, percent)
+
+    app.update_video_status = checked_update
+
+    item_done = make_video_item(0, 1, "http://127.0.0.1/v0", title="Already Done")
+    item_wait = make_video_item(1, 2, "http://127.0.0.1/v1", title="Still Waiting")
+    app.fetched_entries = [item_done, item_wait]
+    app.video_list_titles = {0: "01 - Already Done", 1: "02 - Still Waiting"}
+    app.video_list_vars = {0: FakeVar(True), 1: FakeVar(True)}
+    app.video_list_checks = {0: FakeWidget(state="normal"), 1: FakeWidget(state="normal")}
+    app.video_list_status_labels = {0: FakeWidget(text="Waiting"), 1: FakeWidget(text="Waiting")}
+    app.row_status = {0: "waiting", 1: "waiting"}
+
+    with app.dl_cond:
+        app.is_downloading = True
+        app.completed_keys = {0}
+        app.redownload_keys = {0}
+        app.enqueue_jobs_locked([(0, item_done), (1, item_wait)], str(tmp_path), app.snapshot_download_options())
+
+    if stop_reason == "missing_ffmpeg":
+        monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: False)
+    else:
+        monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
+
+        class LowResYDL:
+            def __init__(self, opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                return {"formats": [{"height": 480}]}
+
+        monkeypatch.setattr(gui.yt_dlp, "YoutubeDL", LowResYDL)
+
+    app.download_process(app.snapshot_download_options(), [(0, item_done), (1, item_wait)])
+
+    assert lock_held_calls and all(not held for held in lock_held_calls)
+    assert app.redownload_keys == set()
+    assert 0 in app.completed_keys
+    assert app.row_status[0] == "done"
+    assert app.video_list_status_labels[0].cget("text") == "Done"
+    assert app.video_list_vars[0].get() is False
+    assert app.video_list_checks[0].cget("state") == "normal"
+    # Non-redownload row stays waiting and checked
+    assert app.row_status[1] == "waiting"
+    assert app.video_list_vars[1].get() is True
+
+    # Selecting All and clicking Download must NOT repeat row 0
+    app.select_all_var.set(True)
+    app.toggle_select_all()
+    assert app.video_list_vars[0].get() is False
+    assert app.video_list_vars[1].get() is True
+
+    downloaded = []
+    monkeypatch.setattr(gui, "ensure_ffmpeg_in_path", lambda: True)
+    app.check_quality_available = lambda opts, entries: True
+    app.download_one = lambda key, it, sdir, opts: downloaded.append(key) or "ok"
+    app.start_download()
+    app.download_thread.join(timeout=5.0)
+    assert downloaded == [1]
+
+
+def test_download_one_clears_redownload_key_before_publishing_done_or_skipped(tmp_path):
+    for media_outcome, expected_status in (("ok", "done"), ("unavailable", "skipped")):
+        app = make_headless_app(save_dir=tmp_path)
+        app._download_media = lambda key, item, video_dir, options, out=media_outcome: (
+            (out, _write_file(os.path.join(video_dir, "01 - Track.mp4"), b"new"))
+            if out == "ok"
+            else (out, "Private video")
+        )
+        with app.dl_cond:
+            app.completed_keys = {0}
+            app.redownload_keys = {0}
+
+        observed = {}
+
+        def intercept_status(key, status, percent=None):
+            if status == expected_status:
+                with app.dl_cond:
+                    observed["in_redownload"] = key in app.redownload_keys
+                    observed["in_completed"] = key in app.completed_keys
+                    observed["in_skipped"] = key in app.skipped_keys
+
+        app.update_video_status = intercept_status
+        item = make_video_item(0, 1, "http://127.0.0.1/0", title="Track")
+        app.download_one(0, item, str(tmp_path), app.snapshot_download_options())
+
+        assert observed["in_redownload"] is False
+        if expected_status == "done":
+            assert observed["in_completed"] is True
+            assert observed["in_skipped"] is False
+        else:
+            assert observed["in_skipped"] is True
+            assert observed["in_completed"] is False
+
+
+def _write_file(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
