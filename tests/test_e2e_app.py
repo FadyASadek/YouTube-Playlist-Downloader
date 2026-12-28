@@ -1,6 +1,8 @@
 import gc
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -19,8 +21,9 @@ def e2e_app(tmp_path_factory):
     Parking it off-screen keeps it invisible while allowing real Tk layout, scrolling,
     scaling, and event_generate delivery of virtual events without OS focus."""
     mp = pytest.MonkeyPatch()
-    settings_path = tmp_path_factory.mktemp("e2e_settings") / "settings.json"
-    mp.setattr(gui, "SETTINGS_FILE", str(settings_path))
+    e2e_dir = tmp_path_factory.mktemp("e2e_settings")
+    mp.setattr(gui, "SETTINGS_FILE", str(e2e_dir / "settings.json"))
+    mp.setattr(gui, "ACTIVITY_LOG_FILE", str(e2e_dir / "logs" / "activity.log"))
 
     try:
         app = gui.YouTubeDownloaderApp()
@@ -1104,3 +1107,63 @@ def test_e2e_settings_versions_card_populates_rechecks_ffmpeg_and_fits_min_size(
 
     e2e_app.close_settings()
     e2e_app.update()
+
+
+def test_e2e_settings_shows_earlier_log_after_restart(tmp_path):
+    state_dir = tmp_path / "restart_log_state"
+    state_dir.mkdir()
+    settings_file = state_dir / "settings.json"
+    log_file = state_dir / "logs" / "activity.log"
+    repo_dir = os.path.dirname(os.path.abspath(gui.__file__))
+
+    first_run = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import youtube_downloader_gui as gui\n"
+        "gui.SETTINGS_FILE = sys.argv[2]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[3]\n"
+        "app = gui.YouTubeDownloaderApp()\n"
+        "app.geometry('780x680+30000+30000')\n"
+        "app.update()\n"
+        "app.log_message('previous-session-marker')\n"
+        "app.update()\n"
+        "handler = app.protocol('WM_DELETE_WINDOW')\n"
+        "assert handler, 'WM_DELETE_WINDOW handler not registered'\n"
+        "app.tk.call(handler)\n"
+    )
+    second_run = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import youtube_downloader_gui as gui\n"
+        "gui.SETTINGS_FILE = sys.argv[2]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[3]\n"
+        "app = gui.YouTubeDownloaderApp()\n"
+        "app.geometry('780x680+30000+30000')\n"
+        "app.update()\n"
+        "app.open_settings()\n"
+        "app.settings_window.geometry('+30000+30000')\n"
+        "app.update()\n"
+        "text = app.settings_log_box.get('1.0', 'end')\n"
+        "print(json.dumps(text))\n"
+        "app.tk.call(app.protocol('WM_DELETE_WINDOW'))\n"
+    )
+
+    r1 = subprocess.run(
+        [sys.executable, "-c", first_run, repo_dir, str(settings_file), str(log_file)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r1.returncode == 0, r1.stderr
+
+    r2 = subprocess.run(
+        [sys.executable, "-c", second_run, repo_dir, str(settings_file), str(log_file)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r2.returncode == 0, r2.stderr
+    log_text = json.loads(r2.stdout.strip().splitlines()[-1])
+    assert "previous-session-marker" in log_text
+    assert "--- App started ---" in log_text
+    assert log_text.index("previous-session-marker") < log_text.rindex("--- App started ---")

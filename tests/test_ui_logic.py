@@ -413,6 +413,61 @@ def test_log_buffer_bounds_to_1000_lines_without_settings_window():
     assert app.log_buffer[-1] == "line-1149"
 
 
+def test_log_message_writes_file_before_after_keeps_buffer_untimestamped_and_stops_on_closing(tmp_path):
+    from app_storage import ActivityLogFile
+
+    log_path = tmp_path / "logs" / "activity.log"
+    app = make_headless_app()
+    app._activity_log = ActivityLogFile(log_path)
+    app.log_message = gui.YouTubeDownloaderApp.log_message.__get__(app, gui.YouTubeDownloaderApp)
+
+    deferred = []
+    app.after = lambda _delay, fn: deferred.append(fn)
+
+    app.log_message("written synchronously")
+
+    # File write happens in the calling thread before after() callbacks run
+    assert log_path.is_file()
+    disk_lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(disk_lines) == 1
+    assert disk_lines[0].endswith("  written synchronously")
+    assert list(app.log_buffer) == []
+
+    for fn in deferred:
+        fn()
+    assert list(app.log_buffer) == ["written synchronously"]
+
+    # Once closing, log_message returns at once without touching disk or scheduling after()
+    deferred.clear()
+    app._closing = True
+    app.log_message("Error downloading cut-off worker")
+    assert deferred == []
+    assert len(log_path.read_text(encoding="utf-8").splitlines()) == 1
+    assert list(app.log_buffer) == ["written synchronously"]
+
+
+def test_startup_log_loads_last_200_lines_before_app_started(tmp_path):
+    from app_storage import ActivityLogFile
+
+    log_path = tmp_path / "logs" / "activity.log"
+    log_path.parent.mkdir(parents=True)
+    prior_lines = [f"2026-01-01 00:00:00  old-{i}" for i in range(250)]
+    log_path.write_text("\n".join(prior_lines) + "\n", encoding="utf-8")
+
+    app = make_headless_app()
+    app._activity_log = ActivityLogFile(log_path)
+    app.log_message = gui.YouTubeDownloaderApp.log_message.__get__(app, gui.YouTubeDownloaderApp)
+
+    app._load_startup_log()
+
+    buf = list(app.log_buffer)
+    assert len(buf) == 201
+    assert buf[0] == "2026-01-01 00:00:00  old-50"
+    assert buf[-2] == "2026-01-01 00:00:00  old-249"
+    assert buf[-1] == "--- App started ---"
+    assert log_path.read_text(encoding="utf-8").splitlines()[-1].endswith("  --- App started ---")
+
+
 @pytest.mark.parametrize(
     (
         "loading",

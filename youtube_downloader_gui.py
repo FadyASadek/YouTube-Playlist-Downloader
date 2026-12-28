@@ -22,6 +22,8 @@ from tkinter import messagebox, filedialog
 import customtkinter as ctk
 import yt_dlp
 
+from app_storage import ActivityLogFile
+
 # Support both PyInstaller frozen executable and standard Python script
 if getattr(sys, 'frozen', False):
     SCRIPT_DIR = os.path.dirname(os.path.abspath(sys.executable))
@@ -29,6 +31,7 @@ else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SETTINGS_FILE = os.path.join(SCRIPT_DIR, 'settings.json')
+ACTIVITY_LOG_FILE = os.path.join(SCRIPT_DIR, 'logs', 'activity.log')
 
 def ensure_ffmpeg_in_path():
     """Auto-detect ffmpeg in script dir, WinGet packages, or standard paths and append to PATH."""
@@ -203,6 +206,7 @@ REPLACE_RETRY_DELAY = 0.25
 STAGING_CLEANUP_RETRIES = 5
 STAGING_CLEANUP_RETRY_DELAY = 0.2
 LOG_MAX_LINES = 1000
+STARTUP_LOG_TAIL_LINES = 200
 ROW_RENDER_BATCH_SIZE = 5
 ROW_HEIGHT = 38
 
@@ -832,6 +836,8 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.save_dir = default_downloads_dir()
         self._stored_save_dir = None
         self.log_buffer = deque(maxlen=LOG_MAX_LINES)
+        self._closing = False
+        self._activity_log = ActivityLogFile(ACTIVITY_LOG_FILE)
         self.settings_window = None
         self._settings_open = False
         self.settings_log_box = None
@@ -892,6 +898,8 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.create_context_menu()
         self.load_settings()
         self.update_action_buttons()
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self._load_startup_log()
 
     def setup_ui(self):
         # Internal variables keep settings.json schema stable; OptionMenus bind only to display vars
@@ -1818,10 +1826,27 @@ class YouTubeDownloaderApp(ctk.CTk):
         elif state.main_action == 'download':
             self.start_download()
 
+    def _load_startup_log(self):
+        if self._activity_log is not None:
+            self.log_buffer.extend(self._activity_log.tail(STARTUP_LOG_TAIL_LINES))
+        self.log_message("--- App started ---")
+
+    def destroy(self):
+        if self._closing:
+            return
+        self._closing = True
+        super().destroy()
+
     def log_message(self, message):
+        if self._closing:
+            return
+        if self._activity_log is not None:
+            self._activity_log.write(message)
         lines = str(message).splitlines() or [""]
 
         def _log():
+            if self._closing:
+                return
             self.log_buffer.extend(lines)
             if not self._settings_open or self.settings_log_box is None:
                 return

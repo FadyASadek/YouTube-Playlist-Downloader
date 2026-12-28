@@ -105,9 +105,10 @@ class DialogRecorder:
 
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch, tmp_path):
-    """Isolate SETTINGS_FILE and suppress all tkinter.messagebox popups for every test."""
+    """Isolate SETTINGS_FILE and ACTIVITY_LOG_FILE and suppress tkinter.messagebox popups."""
     settings_path = tmp_path / "settings.json"
     monkeypatch.setattr(gui, "SETTINGS_FILE", str(settings_path))
+    monkeypatch.setattr(gui, "ACTIVITY_LOG_FILE", str(tmp_path / "logs" / "activity.log"))
 
     recorder = DialogRecorder()
     for name in (
@@ -402,6 +403,8 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.save_dir = str(save_dir)
     app._stored_save_dir = str(save_dir) if save_dir else None
     app.log_buffer = deque(maxlen=gui.LOG_MAX_LINES)
+    app._closing = False
+    app._activity_log = None
     app.settings_window = None
     app._settings_open = False
     app.settings_log_box = None
