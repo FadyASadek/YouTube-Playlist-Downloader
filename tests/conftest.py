@@ -53,6 +53,10 @@ class FakeEntry(FakeWidget):
         super().__init__(state="normal")
         self._text = text
         self._cursor = len(text)
+        self.focused = False
+
+    def focus_set(self):
+        self.focused = True
 
     def _resolve_index(self, index):
         if index in ("end", "END"):
@@ -105,9 +109,11 @@ class DialogRecorder:
 
 @pytest.fixture(autouse=True)
 def isolated_env(monkeypatch, tmp_path):
-    """Isolate SETTINGS_FILE and ACTIVITY_LOG_FILE and suppress tkinter.messagebox popups."""
+    """Isolate persisted app files and suppress all tkinter.messagebox popups."""
     settings_path = tmp_path / "settings.json"
     monkeypatch.setattr(gui, "SETTINGS_FILE", str(settings_path))
+    monkeypatch.setattr(gui, "QUEUE_FILE", str(tmp_path / "queue.json"))
+    monkeypatch.setattr(gui, "QUEUE_LOCK_FILE", str(tmp_path / "queue.lock"))
     monkeypatch.setattr(gui, "ACTIVITY_LOG_FILE", str(tmp_path / "logs" / "activity.log"))
 
     recorder = DialogRecorder()
@@ -416,6 +422,13 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
     app.loaded_urls = set()
     app.list_finished = False
     app.is_loading = False
+    app._loading_urls = []
+    app.job_targets = {}
+    app._session_changed_fields = {}
+    app._queue_lock = None
+    app._queue_writer = None
+    app._queue_save_after_id = None
+    app._queue_save_pending = False
     app._load_token = 0
     app._render_token = 0
     app._pending_render_items = deque()
@@ -498,6 +511,7 @@ def make_headless_app(save_dir="", quality="720p (FFmpeg)", subtitles=False, aut
         fn()
 
     app.after = after
+    app.winfo_viewable = lambda: True
 
     def log_message(msg):
         app.logs.append(msg)

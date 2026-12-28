@@ -1,8 +1,12 @@
 settings.json
+queue.json
+queue.json.bad
+queue.lock
+.queue.*.tmp
+logs/
 __pycache__/
 *.pyc
 build/
 dist/
 *.spec
 *.exe
-logs/

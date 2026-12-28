@@ -23,6 +23,8 @@ def e2e_app(tmp_path_factory):
     mp = pytest.MonkeyPatch()
     e2e_dir = tmp_path_factory.mktemp("e2e_settings")
     mp.setattr(gui, "SETTINGS_FILE", str(e2e_dir / "settings.json"))
+    mp.setattr(gui, "QUEUE_FILE", str(e2e_dir / "queue.json"))
+    mp.setattr(gui, "QUEUE_LOCK_FILE", str(e2e_dir / "queue.lock"))
     mp.setattr(gui, "ACTIVITY_LOG_FILE", str(e2e_dir / "logs" / "activity.log"))
 
     try:
@@ -1113,6 +1115,8 @@ def test_e2e_settings_shows_earlier_log_after_restart(tmp_path):
     state_dir = tmp_path / "restart_log_state"
     state_dir.mkdir()
     settings_file = state_dir / "settings.json"
+    queue_file = state_dir / "queue.json"
+    lock_file = state_dir / "queue.lock"
     log_file = state_dir / "logs" / "activity.log"
     repo_dir = os.path.dirname(os.path.abspath(gui.__file__))
 
@@ -1121,7 +1125,9 @@ def test_e2e_settings_shows_earlier_log_after_restart(tmp_path):
         "sys.path.insert(0, sys.argv[1])\n"
         "import youtube_downloader_gui as gui\n"
         "gui.SETTINGS_FILE = sys.argv[2]\n"
-        "gui.ACTIVITY_LOG_FILE = sys.argv[3]\n"
+        "gui.QUEUE_FILE = sys.argv[3]\n"
+        "gui.QUEUE_LOCK_FILE = sys.argv[4]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[5]\n"
         "app = gui.YouTubeDownloaderApp()\n"
         "app.geometry('780x680+30000+30000')\n"
         "app.update()\n"
@@ -1136,7 +1142,9 @@ def test_e2e_settings_shows_earlier_log_after_restart(tmp_path):
         "sys.path.insert(0, sys.argv[1])\n"
         "import youtube_downloader_gui as gui\n"
         "gui.SETTINGS_FILE = sys.argv[2]\n"
-        "gui.ACTIVITY_LOG_FILE = sys.argv[3]\n"
+        "gui.QUEUE_FILE = sys.argv[3]\n"
+        "gui.QUEUE_LOCK_FILE = sys.argv[4]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[5]\n"
         "app = gui.YouTubeDownloaderApp()\n"
         "app.geometry('780x680+30000+30000')\n"
         "app.update()\n"
@@ -1148,8 +1156,9 @@ def test_e2e_settings_shows_earlier_log_after_restart(tmp_path):
         "app.tk.call(app.protocol('WM_DELETE_WINDOW'))\n"
     )
 
+    common = [repo_dir, str(settings_file), str(queue_file), str(lock_file), str(log_file)]
     r1 = subprocess.run(
-        [sys.executable, "-c", first_run, repo_dir, str(settings_file), str(log_file)],
+        [sys.executable, "-c", first_run, *common],
         capture_output=True,
         text=True,
         timeout=30,
@@ -1157,7 +1166,7 @@ def test_e2e_settings_shows_earlier_log_after_restart(tmp_path):
     assert r1.returncode == 0, r1.stderr
 
     r2 = subprocess.run(
-        [sys.executable, "-c", second_run, repo_dir, str(settings_file), str(log_file)],
+        [sys.executable, "-c", second_run, *common],
         capture_output=True,
         text=True,
         timeout=30,
@@ -1167,3 +1176,383 @@ def test_e2e_settings_shows_earlier_log_after_restart(tmp_path):
     assert "previous-session-marker" in log_text
     assert "--- App started ---" in log_text
     assert log_text.index("previous-session-marker") < log_text.rindex("--- App started ---")
+
+
+def test_e2e_wm_delete_window_saves_and_reopen_restores_rows_ticks_button_and_status(tmp_path):
+    state_dir = tmp_path / "restart_queue_state"
+    state_dir.mkdir()
+    dl_dir = state_dir / "downloads"
+    dl_dir.mkdir()
+    settings_file = state_dir / "settings.json"
+    queue_file = state_dir / "queue.json"
+    lock_file = state_dir / "queue.lock"
+    log_file = state_dir / "logs" / "activity.log"
+    repo_dir = os.path.dirname(os.path.abspath(gui.__file__))
+
+    first_window = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import youtube_downloader_gui as gui\n"
+        "gui.SETTINGS_FILE = sys.argv[2]\n"
+        "gui.QUEUE_FILE = sys.argv[3]\n"
+        "gui.QUEUE_LOCK_FILE = sys.argv[4]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[5]\n"
+        "app = gui.YouTubeDownloaderApp()\n"
+        "app.geometry('780x680+30000+30000')\n"
+        "app.update()\n"
+        "items = [\n"
+        "    {'key': 0, 'index': 1, 'playlist': 'P', 'subdir': 'P', 'source_url': 'http://127.0.0.1/pl',\n"
+        "     'entry': {'webpage_url': 'http://127.0.0.1/v1', 'title': 'Done One', 'duration': 60}},\n"
+        "    {'key': 1, 'index': 2, 'playlist': 'P', 'subdir': 'P', 'source_url': 'http://127.0.0.1/pl',\n"
+        "     'entry': {'webpage_url': 'http://127.0.0.1/v2', 'title': 'Keep Ticked', 'duration': 125}},\n"
+        "    {'key': 2, 'index': 3, 'playlist': 'P', 'subdir': 'P', 'source_url': 'http://127.0.0.1/pl',\n"
+        "     'entry': {'webpage_url': 'http://127.0.0.1/v3', 'title': 'Keep Unticked', 'duration': 200}},\n"
+        "]\n"
+        "app.fetched_entries = items\n"
+        "app.populate_video_list(items)\n"
+        "with app.dl_cond:\n"
+        "    app.completed_keys.add(0)\n"
+        "app.video_list_vars[2].set(False)\n"
+        "app.job_targets[1] = (sys.argv[6], gui.DownloadOptions(quality='1080p (FFmpeg)'))\n"
+        "app.update()\n"
+        "handler = app.protocol('WM_DELETE_WINDOW')\n"
+        "assert handler, 'WM_DELETE_WINDOW handler not registered'\n"
+        "app.tk.call(handler)\n"
+    )
+    second_window = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import youtube_downloader_gui as gui\n"
+        "gui.SETTINGS_FILE = sys.argv[2]\n"
+        "gui.QUEUE_FILE = sys.argv[3]\n"
+        "gui.QUEUE_LOCK_FILE = sys.argv[4]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[5]\n"
+        "app = gui.YouTubeDownloaderApp()\n"
+        "app.geometry('780x680+30000+30000')\n"
+        "app.update()\n"
+        "result = {\n"
+        "    'titles': [app.video_list_titles[k] for k in sorted(app.video_list_titles)],\n"
+        "    'ticks': [app.video_list_vars[k].get() for k in sorted(app.video_list_vars)],\n"
+        "    'button_text': app.main_action_btn.cget('text'),\n"
+        "    'status_text': app.status_label.cget('text'),\n"
+        "    'target_quality': app.job_targets[0][1].quality,\n"
+        "    'target_dir': app.job_targets[0][0],\n"
+        "}\n"
+        "print(json.dumps(result))\n"
+        "app.tk.call(app.protocol('WM_DELETE_WINDOW'))\n"
+    )
+
+    common = [repo_dir, str(settings_file), str(queue_file), str(lock_file), str(log_file)]
+    r1 = subprocess.run(
+        [sys.executable, "-c", first_window, *common, str(dl_dir)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r1.returncode == 0, r1.stderr
+    assert queue_file.is_file()
+
+    r2 = subprocess.run(
+        [sys.executable, "-c", second_window, *common],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r2.returncode == 0, r2.stderr
+    observed = json.loads(r2.stdout.strip().splitlines()[-1])
+    assert observed["titles"] == ["02 - Keep Ticked", "03 - Keep Unticked"]
+    assert observed["ticks"] == [True, False]
+    assert observed["button_text"] == "Download 1 video"
+    assert observed["status_text"] == "2 unfinished videos restored. Click Download to continue."
+    assert observed["target_quality"] == "1080p (FFmpeg)"
+    assert observed["target_dir"] == str(dl_dir)
+
+
+def test_e2e_wm_delete_window_mid_real_download_keeps_video_saved(
+    tmp_path, media_server, sample_media
+):
+    payload = sample_media["mp4_audio_bytes"]
+    half = len(payload) // 2
+    in_flight = threading.Event()
+    release_media = threading.Event()
+
+    media_server.add_html_video("/e2e-mid", "Mid Close Video", "/e2e-mid.mp4")
+
+    def serve_slow(req, _count):
+        req.send_response(200)
+        req.send_header("Content-Type", "video/mp4")
+        req.send_header("Content-Length", str(len(payload)))
+        req.send_header("Connection", "close")
+        req.end_headers()
+        try:
+            req.wfile.write(payload[:half])
+            req.wfile.flush()
+        except OSError:
+            return
+        in_flight.set()
+        release_media.wait(timeout=15.0)
+
+    media_server.add_route("/e2e-mid.mp4", serve_slow)
+
+    state_dir = tmp_path / "mid_dl_close"
+    dl_dir = state_dir / "dl"
+    dl_dir.mkdir(parents=True)
+    settings_file = state_dir / "settings.json"
+    queue_file = state_dir / "queue.json"
+    lock_file = state_dir / "queue.lock"
+    log_file = state_dir / "logs" / "activity.log"
+    repo_dir = os.path.dirname(os.path.abspath(gui.__file__))
+
+    child_code = (
+        "import sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import youtube_downloader_gui as gui\n"
+        "gui.SETTINGS_FILE = sys.argv[2]\n"
+        "gui.QUEUE_FILE = sys.argv[3]\n"
+        "gui.QUEUE_LOCK_FILE = sys.argv[4]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[5]\n"
+        "app = gui.YouTubeDownloaderApp()\n"
+        "app.geometry('780x680+80+80')\n"
+        "app.save_dir = sys.argv[6]\n"
+        "orig_opts = app.get_ydl_opts\n"
+        "def no_proxy(opts, sdir, idx):\n"
+        "    d = orig_opts(opts, sdir, idx)\n"
+        "    d['proxy'] = ''\n"
+        "    return d\n"
+        "app.get_ydl_opts = no_proxy\n"
+        "app.check_quality_available = lambda opts, entries: True\n"
+        "item = {'key': 0, 'index': 1, 'playlist': 'Mid', 'subdir': None,\n"
+        "        'source_url': sys.argv[7],\n"
+        "        'entry': {'webpage_url': sys.argv[7], 'title': 'Mid Close Video', 'duration': 15}}\n"
+        "app.fetched_entries = [item]\n"
+        "app.populate_video_list([item])\n"
+        "def begin():\n"
+        "    app.start_download()\n"
+        "    poll()\n"
+        "def poll():\n"
+        "    with app.dl_cond:\n"
+        "        pct = app.active_progress.get(0, 0.0)\n"
+        "    if pct > 0.0 and app.winfo_viewable():\n"
+        "        app.tk.call(app.protocol('WM_DELETE_WINDOW'))\n"
+        "        return\n"
+        "    app.after(30, poll)\n"
+        "app.after(100, begin)\n"
+        "app.after(15000, app.destroy)\n"
+        "app.mainloop()\n"
+    )
+
+    try:
+        res = subprocess.run(
+            [
+                sys.executable, "-c", child_code,
+                repo_dir, str(settings_file), str(queue_file), str(lock_file), str(log_file),
+                str(dl_dir), media_server.url("/e2e-mid"),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    finally:
+        release_media.set()
+
+    assert res.returncode == 0, res.stderr
+    assert in_flight.is_set()
+    assert queue_file.is_file()
+    saved = json.loads(queue_file.read_text(encoding="utf-8"))
+    assert [it["entry"]["title"] for it in saved["items"]] == ["Mid Close Video"]
+    assert saved["items"][0]["target"]["save_dir"] == str(dl_dir)
+    assert "Error downloading Mid Close Video" not in log_file.read_text(encoding="utf-8")
+
+
+def test_e2e_restore_three_playlists_seven_rows_draws_headers_and_checkbox_widgets(tmp_path):
+    state_dir = tmp_path / "three_pl"
+    dl_dir = state_dir / "dl"
+    dl_dir.mkdir(parents=True)
+    settings_file = state_dir / "settings.json"
+    queue_file = state_dir / "queue.json"
+    lock_file = state_dir / "queue.lock"
+    log_file = state_dir / "logs" / "activity.log"
+    repo_dir = os.path.dirname(os.path.abspath(gui.__file__))
+
+    spec = [
+        ("Playlist Alpha", "Playlist Alpha", 1, True),
+        ("Playlist Alpha", "Playlist Alpha", 2, False),
+        ("Playlist Beta", "Playlist Beta", 1, True),
+        ("Playlist Beta", "Playlist Beta", 2, True),
+        ("Playlist Beta", "Playlist Beta", 3, False),
+        ("Playlist Gamma", "Playlist Gamma", 1, False),
+        ("Playlist Gamma", "Playlist Gamma", 2, True),
+    ]
+    queue_items = [
+        {
+            "index": idx,
+            "playlist": pl,
+            "subdir": sub,
+            "source_url": f"http://127.0.0.1/{sub.replace(' ', '_')}",
+            "entry": {
+                "webpage_url": f"http://127.0.0.1/v{n}",
+                "title": f"Row {n}",
+                "duration": 60 + n,
+            },
+            "checked": checked,
+            "redownload": False,
+            "target": None,
+        }
+        for n, (pl, sub, idx, checked) in enumerate(spec, start=1)
+    ]
+    queue_file.write_text(
+        json.dumps({"version": 1, "items": queue_items, "pending_links": []}),
+        encoding="utf-8",
+    )
+
+    child_code = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import customtkinter as ctk\n"
+        "import youtube_downloader_gui as gui\n"
+        "gui.SETTINGS_FILE = sys.argv[2]\n"
+        "gui.QUEUE_FILE = sys.argv[3]\n"
+        "gui.QUEUE_LOCK_FILE = sys.argv[4]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[5]\n"
+        "app = gui.YouTubeDownloaderApp()\n"
+        "app.geometry('780x680+80+80')\n"
+        "def check():\n"
+        "    if app.winfo_viewable() and not app._render_active and len(app.video_list_rows) == 7:\n"
+        "        children = app.video_list_frame.winfo_children()\n"
+        "        headers = [w.cget('text') for w in children if isinstance(w, ctk.CTkLabel)]\n"
+        "        row_frames = [w for w in children if isinstance(w, ctk.CTkFrame)]\n"
+        "        checkbox_states = []\n"
+        "        for rf in row_frames:\n"
+        "            cbs = [c for c in rf.winfo_children() if isinstance(c, ctk.CTkCheckBox)]\n"
+        "            assert len(cbs) == 1\n"
+        "            checkbox_states.append(bool(cbs[0].get()))\n"
+        "        out = {\n"
+        "            'headers': headers,\n"
+        "            'row_count': len(row_frames),\n"
+        "            'checkbox_states': checkbox_states,\n"
+        "            'button_text': app.main_action_btn.cget('text'),\n"
+        "            'status_text': app.status_label.cget('text'),\n"
+        "        }\n"
+        "        print(json.dumps(out), flush=True)\n"
+        "        app.tk.call(app.protocol('WM_DELETE_WINDOW'))\n"
+        "        return\n"
+        "    app.after(30, check)\n"
+        "app.after(120, check)\n"
+        "app.after(10000, app.destroy)\n"
+        "app.mainloop()\n"
+    )
+
+    res = subprocess.run(
+        [
+            sys.executable, "-c", child_code,
+            repo_dir, str(settings_file), str(queue_file), str(lock_file), str(log_file),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    observed = json.loads(res.stdout.strip().splitlines()[-1])
+    assert observed["headers"] == ["Playlist Alpha", "Playlist Beta", "Playlist Gamma"]
+    assert observed["row_count"] == 7
+    assert observed["checkbox_states"] == [True, False, True, True, False, False, True]
+    assert observed["button_text"] == "Download 4 videos"
+    assert observed["status_text"] == "7 unfinished videos restored. Click Download to continue."
+
+
+@pytest.mark.parametrize("window_open_delay_s", [0, 0.2], ids=["normal_start", "slow_window_open"])
+def test_e2e_restore_pending_link_enter_loads_and_key_release_emptying_deletes_queue(
+    tmp_path, media_server, sample_media, window_open_delay_s
+):
+    payload = sample_media["mp4_audio_bytes"]
+    media_server.add_html_video("/e2e-enter", "Enter Loaded Video", "/e2e-enter.mp4")
+    media_server.add_static("/e2e-enter.mp4", payload, "video/mp4")
+
+    state_dir = tmp_path / "enter_restore"
+    state_dir.mkdir()
+    settings_file = state_dir / "settings.json"
+    queue_file = state_dir / "queue.json"
+    lock_file = state_dir / "queue.lock"
+    log_file = state_dir / "logs" / "activity.log"
+    repo_dir = os.path.dirname(os.path.abspath(gui.__file__))
+    link_url = media_server.url("/e2e-enter")
+
+    queue_file.write_text(
+        json.dumps({"version": 1, "items": [], "pending_links": [link_url]}),
+        encoding="utf-8",
+    )
+
+    child_code = (
+        "import json, os, sys, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import youtube_downloader_gui as gui\n"
+        "gui.SETTINGS_FILE = sys.argv[2]\n"
+        "gui.QUEUE_FILE = sys.argv[3]\n"
+        "gui.QUEUE_LOCK_FILE = sys.argv[4]\n"
+        "gui.ACTIVITY_LOG_FILE = sys.argv[5]\n"
+        "app = gui.YouTubeDownloaderApp()\n"
+        "app.geometry('780x680+80+80')\n"
+        "inner = app.url_entry._entry\n"
+        "state = {'phase': 'init', 'has_key_release': False, 'focused_before_enter': False,\n"
+        "         'deleted_while_open': False, 'titles': []}\n"
+        "def start_enter():\n"
+        "    if not app.winfo_viewable():\n"
+        "        app.after(150, start_enter)\n"
+        "        return\n"
+        "    state['has_key_release'] = bool(inner.bind('<KeyRelease>'))\n"
+        "    focused = app.focus_get()\n"
+        "    state['focused_before_enter'] = (focused == inner)\n"
+        "    focused.event_generate('<Return>', when='now')\n"
+        "    state['phase'] = 'loading'\n"
+        "    poll()\n"
+        "def poll():\n"
+        "    if state['phase'] == 'loading':\n"
+        "        if not app.is_loading and len(app.fetched_entries) == 1:\n"
+        "            state['titles'] = [it['entry']['title'] for it in app.fetched_entries]\n"
+        "            app.clear_list()\n"
+        "            state['phase'] = 'wait_cleared'\n"
+        "    elif state['phase'] == 'wait_cleared':\n"
+        "        if not os.path.exists(gui.QUEUE_FILE) and not app._queue_save_pending:\n"
+        "            app._set_entry_text(sys.argv[6])\n"
+        "            inner.event_generate('<KeyRelease>', when='now')\n"
+        "            state['phase'] = 'wait_saved'\n"
+        "    elif state['phase'] == 'wait_saved':\n"
+        "        if os.path.isfile(gui.QUEUE_FILE) and not app._queue_save_pending:\n"
+        "            app._set_entry_text('')\n"
+        "            inner.event_generate('<KeyRelease>', when='now')\n"
+        "            state['phase'] = 'wait_deleted'\n"
+        "    elif state['phase'] == 'wait_deleted':\n"
+        "        if not os.path.exists(gui.QUEUE_FILE) and app.winfo_viewable():\n"
+        "            state['deleted_while_open'] = True\n"
+        "            print(json.dumps(state), flush=True)\n"
+        "            app.tk.call(app.protocol('WM_DELETE_WINDOW'))\n"
+        "            return\n"
+        "    app.after(30, poll)\n"
+        "def timeout_dump():\n"
+        "    print(json.dumps({**state, 'timed_out': True, 'focus': str(app.focus_get()),\n"
+        "                      'is_loading': app.is_loading, 'entry': app.url_entry.get()}), flush=True)\n"
+        "    app.destroy()\n"
+        "app.after(150, start_enter)\n"
+        "app.after(15000, timeout_dump)\n"
+        "app.after(0, time.sleep, float(sys.argv[7]))\n"
+        "app.mainloop()\n"
+    )
+
+    res = subprocess.run(
+        [
+            sys.executable, "-c", child_code,
+            repo_dir, str(settings_file), str(queue_file), str(lock_file), str(log_file), link_url,
+            str(window_open_delay_s),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, res.stderr
+    observed = json.loads(res.stdout.strip().splitlines()[-1])
+    assert observed.get("timed_out") is not True, f"Timed out: {observed}"
+    assert observed["has_key_release"] is True
+    assert observed["focused_before_enter"] is True
+    assert len(observed["titles"]) == 1
+    assert "Enter Loaded Video" in observed["titles"][0]
+    assert observed["deleted_while_open"] is True
