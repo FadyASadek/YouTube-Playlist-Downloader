@@ -15,6 +15,7 @@ English | [العربية](README.ar.md)
 - Save video in 1080p, 720p, or 480p, or audio as MP3.
 - Run up to five downloads at the same time, and add more while they run.
 - Cancel and continue later from partly downloaded files.
+- Restore unfinished videos and pending links after closing or restarting, and keep the activity log across restarts.
 - Download finished videos again safely; the old file is replaced only after the new download completes.
 - Download subtitles in Arabic, English, or all languages, and embed Arabic and English in the video.
 - Translate English captions to Arabic when a video has no Arabic captions.
@@ -69,6 +70,8 @@ English | [العربية](README.ar.md)
 
 **While downloading.** Paste another link and click **Add N videos** to queue it. **Cancel** stops the session; **Download** continues it from the partly downloaded files.
 
+**After a restart.** Unfinished videos and pending links are saved in `queue.json` next to `settings.json`. Videos you had already clicked **Download** for keep their folder, quality, and other download options; changing one of these while nothing is downloading updates the ticked ones. Other videos use the current settings. When you open the app again, the list is restored without starting automatically: click **Download** to continue, or press `Enter` to load pending links. Clicking **Clear** (or finishing every video) removes the saved list, including links in the link box. If you open a second window while one is already running, it works normally without restoring or saving the queue.
+
 **Downloading again.** Finished rows stay unticked with an active checkbox. Tick one or more finished videos, click **Download again (N)** in the list header, and confirm. The app downloads into a temporary staging folder inside the target directory and replaces the old file only after the new copy is complete, including translating and embedding the subtitles, so a failed or cancelled run leaves the old file untouched.
 
 **Quality.** The app checks the first selected video before it starts. If that video does not have the chosen quality, the app stops and lists the qualities it has.
@@ -84,7 +87,7 @@ English | [العربية](README.ar.md)
 | **Put subtitles inside the video file** | On | Adds Arabic and English as selectable tracks. |
 | **Add the video's picture to the file** | Off | Embeds the thumbnail. |
 
-The **Settings** window also shows a **Versions** card (the installed **yt-dlp**, **FFmpeg**, and **JavaScript** runtime versions, including why a runtime is not used if it is too old or `yt-dlp-ejs` is missing) and the **Activity log**, with errors and yt-dlp warnings. Preferences are stored in `settings.json` next to the script.
+The **Settings** window also shows a **Versions** card (the installed **yt-dlp**, **FFmpeg**, and **JavaScript** runtime versions, including why a runtime is not used if it is too old or `yt-dlp-ejs` is missing) and the **Activity log**, with errors and yt-dlp warnings. Preferences are stored in `settings.json` next to the script, and the activity log is saved in `logs/activity.log` (rotated to `logs/activity.log.1` at 2 MB), with the last 200 log lines loaded into **Settings** at startup.
 
 ## Subtitles
 
@@ -110,7 +113,7 @@ With **Audio (MP3)**, subtitles are skipped while **Put subtitles inside the vid
 
 ## Development
 
-The app is a single file, `youtube_downloader_gui.py`, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter), and FFmpeg.
+The app consists of `youtube_downloader_gui.py` and `app_storage.py`, built on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [CustomTkinter](https://github.com/TomSchimansky/CustomTkinter), and FFmpeg.
 
 Ideas for Node/Bun detection, yt-dlp warning logs, video lengths, safe redownloads, and the Versions card came from Kareem Elawamy.
 

@@ -16,11 +16,20 @@ import tempfile
 import time
 import unicodedata
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as dataclass_replace
 import tkinter as tk
 from tkinter import messagebox, filedialog
 import customtkinter as ctk
 import yt_dlp
+
+from app_storage import (
+    ActivityLogFile,
+    CorruptStateError,
+    InstanceLock,
+    JsonStateFile,
+    LatestStateWriter,
+    StateReadError,
+)
 
 # Support both PyInstaller frozen executable and standard Python script
 if getattr(sys, 'frozen', False):
@@ -29,6 +38,9 @@ else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 SETTINGS_FILE = os.path.join(SCRIPT_DIR, 'settings.json')
+QUEUE_FILE = os.path.join(SCRIPT_DIR, 'queue.json')
+QUEUE_LOCK_FILE = os.path.join(SCRIPT_DIR, 'queue.lock')
+ACTIVITY_LOG_FILE = os.path.join(SCRIPT_DIR, 'logs', 'activity.log')
 
 def ensure_ffmpeg_in_path():
     """Auto-detect ffmpeg in script dir, WinGet packages, or standard paths and append to PATH."""
@@ -203,6 +215,10 @@ REPLACE_RETRY_DELAY = 0.25
 STAGING_CLEANUP_RETRIES = 5
 STAGING_CLEANUP_RETRY_DELAY = 0.2
 LOG_MAX_LINES = 1000
+STARTUP_LOG_TAIL_LINES = 200
+QUEUE_SCHEMA_VERSION = 1
+QUEUE_SAVE_DEBOUNCE_MS = 250
+QUEUE_CLOSE_TIMEOUT_S = 2.0
 ROW_RENDER_BATCH_SIZE = 5
 ROW_HEIGHT = 38
 
@@ -237,7 +253,10 @@ def normalize_link(token):
     if not token:
         return None
     if re.match(r'^https?://', token, re.IGNORECASE):
-        parsed = urllib.parse.urlparse(token)
+        try:
+            parsed = urllib.parse.urlparse(token)
+        except ValueError:
+            return None
         if parsed.scheme.lower() in ('http', 'https') and parsed.netloc:
             return token
         return None
@@ -644,12 +663,27 @@ def extract_subtitle_from_video(video_file, output_srt):
     except Exception:
         return False
 
+INVALID_FOLDER_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _sanitize_folder_chars(text):
+    return INVALID_FOLDER_CHARS_RE.sub('_', text).strip().rstrip('. ')
+
+
 def make_folder_name(title):
     """Turn a playlist title into a valid Windows folder name."""
-    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', title).strip().rstrip('. ')
+    name = _sanitize_folder_chars(title)
     if len(name) > 100:
         name = name[:100].rstrip('. ')
     return name or "Playlist"
+
+
+def _is_valid_subdir(subdir):
+    if subdir is None:
+        return True
+    if not isinstance(subdir, str) or not subdir:
+        return False
+    return _sanitize_folder_chars(subdir) == subdir
 
 def _create_staging_dir(target_dir):
     # Use os.mkdir instead of tempfile.mkdtemp so Windows inherits the target folder's ACL
@@ -757,6 +791,152 @@ class DownloadOptions:
     sub_lang: str = "Arabic + English"
     thumbnails: bool = False
 
+
+@dataclass(frozen=True)
+class RestoredQueueItem:
+    item: dict
+    checked: bool
+    redownload: bool
+    target: tuple | None
+
+
+def _clean_duration(seconds):
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    return seconds
+
+
+def _validate_saved_duration(seconds):
+    if seconds is None:
+        return True, None
+    cleaned = _clean_duration(seconds)
+    return (cleaned is not None), cleaned
+
+
+def _validate_saved_url(raw_url):
+    if not isinstance(raw_url, str) or not raw_url or any(ch.isspace() for ch in raw_url):
+        return None
+    return normalize_link(raw_url)
+
+
+def _apply_fields_to_target(target, fields):
+    target_dir, options = target
+    new_dir = fields.get('save_dir', target_dir)
+    option_updates = {k: v for k, v in fields.items() if k != 'save_dir'}
+    new_opts = dataclass_replace(options, **option_updates) if option_updates else options
+    return (new_dir, new_opts)
+
+
+def _serialize_target(target):
+    save_dir, options = target
+    return {
+        'save_dir': save_dir,
+        'options': {
+            'quality': options.quality,
+            'subtitles': options.subtitles,
+            'auto_subtitles': options.auto_subtitles,
+            'embed_subtitles': options.embed_subtitles,
+            'sub_lang': options.sub_lang,
+            'thumbnails': options.thumbnails,
+        },
+    }
+
+
+def _parse_saved_options(raw_opts):
+    if not isinstance(raw_opts, dict):
+        return None
+    raw_quality = raw_opts.get('quality')
+    if not isinstance(raw_quality, str) or (
+        raw_quality not in _QUALITY_INTERNAL_TO_LABEL and raw_quality not in _QUALITY_LEGACY_MAP
+    ):
+        return None
+    raw_sub_lang = raw_opts.get('sub_lang')
+    if not isinstance(raw_sub_lang, str) or raw_sub_lang.strip().lower() not in _SUB_LANG_LOWER_MAP:
+        return None
+    subtitles = _coerce_bool(raw_opts.get('subtitles'), None)
+    auto_subtitles = _coerce_bool(raw_opts.get('auto_subtitles'), None)
+    embed_subtitles = _coerce_bool(raw_opts.get('embed_subtitles'), None)
+    thumbnails = _coerce_bool(raw_opts.get('thumbnails'), None)
+    if None in (subtitles, auto_subtitles, embed_subtitles, thumbnails):
+        return None
+    return DownloadOptions(
+        quality=normalize_quality(raw_quality),
+        subtitles=subtitles,
+        auto_subtitles=auto_subtitles,
+        embed_subtitles=embed_subtitles,
+        sub_lang=normalize_sub_lang(raw_sub_lang),
+        thumbnails=thumbnails,
+    )
+
+
+def _parse_saved_target(raw_target):
+    if raw_target is None:
+        return True, None
+    if not isinstance(raw_target, dict):
+        return False, None
+    save_dir = raw_target.get('save_dir')
+    if not isinstance(save_dir, str) or not save_dir.strip() or not os.path.isabs(save_dir):
+        return False, None
+    options = _parse_saved_options(raw_target.get('options'))
+    if options is None:
+        return False, None
+    return True, (save_dir, options)
+
+
+def _parse_saved_entry(raw_entry):
+    if not isinstance(raw_entry, dict):
+        return None
+    webpage_url = _validate_saved_url(raw_entry.get('webpage_url'))
+    if webpage_url is None:
+        return None
+    title = raw_entry.get('title')
+    if title is not None and not isinstance(title, str):
+        return None
+    duration_ok, duration = _validate_saved_duration(raw_entry.get('duration'))
+    if not duration_ok:
+        return None
+    return {'webpage_url': webpage_url, 'title': title, 'duration': duration}
+
+
+def _parse_saved_queue_item(raw_item):
+    if not isinstance(raw_item, dict):
+        return None
+    index, playlist, subdir = raw_item.get('index'), raw_item.get('playlist'), raw_item.get('subdir')
+    checked, redownload = raw_item.get('checked'), raw_item.get('redownload')
+    if (
+        type(index) is not int or index < 1
+        or not isinstance(playlist, str) or not playlist.strip()
+        or not _is_valid_subdir(subdir)
+        or type(checked) is not bool or type(redownload) is not bool
+    ):
+        return None
+    raw_source = raw_item.get('source_url')
+    source_url = None if raw_source is None else _validate_saved_url(raw_source)
+    entry = _parse_saved_entry(raw_item.get('entry'))
+    target_ok, target = _parse_saved_target(raw_item.get('target'))
+    if (raw_source is not None and source_url is None) or entry is None or not target_ok:
+        return None
+    restored = {
+        'key': 0, 'index': index, 'entry': entry,
+        'playlist': playlist, 'subdir': subdir, 'source_url': source_url,
+    }
+    return RestoredQueueItem(item=restored, checked=checked, redownload=redownload, target=target)
+
+
+def _parse_saved_pending_links(raw_links):
+    if not isinstance(raw_links, list):
+        return []
+    links = []
+    seen = set()
+    for raw_url in raw_links:
+        url = _validate_saved_url(raw_url)
+        if url and url not in seen:
+            seen.add(url)
+            links.append(url)
+    return links
+
 def should_skip_subtitles_for_audio(options):
     return options.subtitles and options.embed_subtitles and "Audio Only" in options.quality
 
@@ -832,6 +1012,8 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.save_dir = default_downloads_dir()
         self._stored_save_dir = None
         self.log_buffer = deque(maxlen=LOG_MAX_LINES)
+        self._closing = False
+        self._activity_log = ActivityLogFile(ACTIVITY_LOG_FILE)
         self.settings_window = None
         self._settings_open = False
         self.settings_log_box = None
@@ -844,6 +1026,13 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.loaded_urls = set()
         self.list_finished = False
         self.is_loading = False
+        self._loading_urls = []
+        self.job_targets = {}
+        self._session_changed_fields = {}
+        self._queue_lock = None
+        self._queue_writer = None
+        self._queue_save_after_id = None
+        self._queue_save_pending = False
         self._load_token = 0
         self._render_token = 0
         self._pending_render_items = deque()
@@ -892,6 +1081,9 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.create_context_menu()
         self.load_settings()
         self.update_action_buttons()
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self._load_startup_log()
+        self._init_queue_persistence()
 
     def setup_ui(self):
         # Internal variables keep settings.json schema stable; OptionMenus bind only to display vars
@@ -939,6 +1131,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.url_entry._entry.bind("<Return>", lambda _e: self.submit_entry_links(), add="+")
         self.url_entry._entry.bind("<<Paste>>", self._on_entry_paste, add="+")
         self.url_entry._entry.bind("<Control-KeyPress>", self._on_entry_control_key, add="+")
+        self.url_entry._entry.bind("<KeyRelease>", self._on_entry_key_release, add="+")
 
         self.paste_btn = ctk.CTkButton(
             link_row,
@@ -1175,18 +1368,68 @@ class YouTubeDownloaderApp(ctk.CTk):
         return ctk.CTkFont(size=size, weight=weight)
 
     def _on_quality_selected(self, label):
-        self.quality_var.set(label_to_quality(label))
+        quality = label_to_quality(label)
+        self.quality_var.set(quality)
         self.save_settings()
+        self._on_target_controls_changed(quality=quality)
 
     def _on_subtitles_selected(self, label):
         enabled, lang = label_to_subtitles(label, self.sub_lang_var.get())
         self.subtitles_var.set(enabled)
         self.sub_lang_var.set(lang)
         self.save_settings()
+        self._on_target_controls_changed(subtitles=enabled, sub_lang=lang)
+
+    def _on_auto_subtitles_toggled(self):
+        self.save_settings()
+        self._on_target_controls_changed(auto_subtitles=bool(self.auto_subtitles_var.get()))
+
+    def _on_embed_subtitles_toggled(self):
+        self.save_settings()
+        self._on_target_controls_changed(embed_subtitles=bool(self.embed_subtitles_var.get()))
+
+    def _on_thumbnail_toggled(self):
+        self.save_settings()
+        self._on_target_controls_changed(thumbnails=bool(self.thumbnail_var.get()))
 
     def _on_parallel_selected(self, value):
         self.parallel_var.set(normalize_parallel(value))
         self.save_settings()
+
+    def _is_row_checked(self, key):
+        var = self.video_list_vars.get(key)
+        return bool(var is not None and var.get())
+
+    def _apply_target_fields(self, keys, fields):
+        changed = False
+        for key in keys:
+            old_target = self.job_targets.get(key)
+            if old_target is None:
+                continue
+            new_target = _apply_fields_to_target(old_target, fields)
+            if new_target != old_target:
+                self.job_targets[key] = new_target
+                changed = True
+        return changed
+
+    def _on_target_controls_changed(self, **fields):
+        with self.dl_cond:
+            running_session = (
+                self.is_downloading
+                and self.workers_enabled
+                and not self.cancel_event.is_set()
+            )
+            finished_keys = self._finished_keys_locked()
+        if running_session:
+            self._session_changed_fields.update(fields)
+            return
+        target_keys = [
+            key
+            for key in self.job_targets
+            if key not in finished_keys and self._is_row_checked(key)
+        ]
+        if self._apply_target_fields(target_keys, fields):
+            self._schedule_queue_save()
 
     def _get_scaling(self, kind='widget'):
         # CustomTkinter exposes active scaling factors only via private _get_*_scaling methods
@@ -1351,7 +1594,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 fg_color=COLOR_ACCENT,
                 hover_color=COLOR_ACCENT_HOVER,
                 font=font_body,
-                command=self.save_settings,
+                command=self._on_auto_subtitles_toggled,
             ).grid(row=2, column=0, sticky="w", padx=16, pady=6)
 
             ctk.CTkCheckBox(
@@ -1362,7 +1605,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 fg_color=COLOR_ACCENT,
                 hover_color=COLOR_ACCENT_HOVER,
                 font=font_body,
-                command=self.save_settings,
+                command=self._on_embed_subtitles_toggled,
             ).grid(row=3, column=0, sticky="w", padx=16, pady=6)
 
             ctk.CTkCheckBox(
@@ -1373,7 +1616,7 @@ class YouTubeDownloaderApp(ctk.CTk):
                 fg_color=COLOR_ACCENT,
                 hover_color=COLOR_ACCENT_HOVER,
                 font=font_body,
-                command=self.save_settings,
+                command=self._on_thumbnail_toggled,
             ).grid(row=4, column=0, sticky="w", padx=16, pady=(6, 14))
 
             versions_card = ctk.CTkFrame(
@@ -1588,12 +1831,16 @@ class YouTubeDownloaderApp(ctk.CTk):
             self._stored_save_dir = dir_path
             self._update_folder_label()
             self.save_settings()
+            self._on_target_controls_changed(save_dir=dir_path)
 
     def _read_clipboard(self):
         try:
             return self.clipboard_get()
         except tk.TclError:
             return ""
+
+    def _on_entry_key_release(self, _event=None):
+        self._schedule_queue_save()
 
     def _on_entry_control_key(self, event):
         # Support Ctrl+V on non-Latin (e.g. Arabic) keyboard layouts where keysym != 'v'
@@ -1656,9 +1903,11 @@ class YouTubeDownloaderApp(ctk.CTk):
             if var is not None:
                 var.set(target)
         self.update_action_buttons()
+        self._schedule_queue_save()
 
     def on_row_check_toggle(self):
         self.update_action_buttons()
+        self._schedule_queue_save()
 
     def _cancel_pending_render(self):
         self._render_token += 1
@@ -1710,6 +1959,9 @@ class YouTubeDownloaderApp(ctk.CTk):
         self._cancel_pending_render()
         self._render_show_headers = False
         self.is_loading = False
+        self._loading_urls = []
+        self.job_targets.clear()
+        self._session_changed_fields.clear()
         self.fetched_entries = []
         self.loaded_urls.clear()
         self.list_finished = False
@@ -1717,11 +1969,13 @@ class YouTubeDownloaderApp(ctk.CTk):
         self._clear_list_widgets()
         self._show_empty_state()
 
+        self._set_entry_text("")
         self._set_link_feedback("")
         self._set_total_progress(0)
         self.status_label.configure(text="Ready")
         self.stats_label.configure(text="")
         self.update_action_buttons()
+        self._schedule_queue_save()
 
     def _compute_current_button_state(self):
         with self.dl_cond:
@@ -1818,10 +2072,229 @@ class YouTubeDownloaderApp(ctk.CTk):
         elif state.main_action == 'download':
             self.start_download()
 
+    def _load_startup_log(self):
+        if self._activity_log is not None:
+            self.log_buffer.extend(self._activity_log.tail(STARTUP_LOG_TAIL_LINES))
+        self.log_message("--- App started ---")
+
+    def _init_queue_persistence(self):
+        lock = InstanceLock(QUEUE_LOCK_FILE)
+        try:
+            acquired = lock.acquire()
+        except OSError as exc:
+            self.log_message(f"Could not open queue lock ({exc}); queue saving is disabled.")
+            self.status_label.configure(text="Ready (queue saving disabled; see Activity log)")
+            return
+        if not acquired:
+            self.log_message("Another window is already open; queue restore and saving are disabled.")
+            self.status_label.configure(text="Ready (another window is open; queue won't be saved)")
+            return
+        self._queue_lock = lock
+        self._load_and_arm_queue_writer(JsonStateFile(QUEUE_FILE))
+
+    def _load_and_arm_queue_writer(self, state_file):
+        try:
+            saved_state = state_file.read()
+        except CorruptStateError:
+            self.log_message("Saved queue was corrupted and moved to queue.json.bad.")
+            self._queue_writer = LatestStateWriter(state_file)
+            return
+        except StateReadError as exc:
+            self.log_message(f"Could not read saved queue ({exc}); queue saving is disabled.")
+            self.status_label.configure(text="Ready (could not read saved queue; see Activity log)")
+            return
+        self._queue_writer = LatestStateWriter(state_file)
+        if saved_state is not None:
+            self._restore_queue_state(saved_state)
+
+    def _collect_restored_items(self, raw_items):
+        if raw_items is None:
+            return [], 0
+        if not isinstance(raw_items, list):
+            return [], 1
+        restored = []
+        dropped = 0
+        for raw_item in raw_items:
+            parsed = _parse_saved_queue_item(raw_item)
+            if parsed is None:
+                dropped += 1
+            else:
+                restored.append(parsed)
+        return restored, dropped
+
+    def _apply_restored_items(self, restored_records):
+        items = [{**record.item, 'key': key} for key, record in enumerate(restored_records)]
+        self.fetched_entries = items
+        self.loaded_urls = {it['source_url'] for it in items if it.get('source_url')}
+        self.list_finished = False
+        self.populate_video_list(items)
+        redownload_restored = set()
+        for key, record in enumerate(restored_records):
+            if record.target is not None:
+                self.job_targets[key] = record.target
+            if not record.checked and key in self.video_list_vars:
+                self.video_list_vars[key].set(False)
+            if record.redownload:
+                redownload_restored.add(key)
+        if redownload_restored:
+            with self.dl_cond:
+                self.completed_keys.update(redownload_restored)
+                self.redownload_keys.update(redownload_restored)
+        self.update_action_buttons()
+
+    def _focus_restored_entry(self):
+        if self._closing:
+            return
+        try:
+            self.url_entry.focus_set()
+        except tk.TclError:
+            pass
+
+    def _schedule_restored_entry_focus(self):
+        if self._closing:
+            return
+        next_step = self._focus_restored_entry if self.winfo_viewable() else self._schedule_restored_entry_focus
+        self.after(20, next_step)
+
+    def _restore_queue_state(self, saved_state):
+        restored_records, dropped = self._collect_restored_items(saved_state.get('items'))
+        pending_links = _parse_saved_pending_links(saved_state.get('pending_links'))
+        if dropped > 0:
+            self.log_message(f"Skipped {dropped} invalid item(s) while restoring saved queue.")
+        if restored_records:
+            self._apply_restored_items(restored_records)
+            count = len(restored_records)
+            noun = "video" if count == 1 else "videos"
+            msg = f"{count} unfinished {noun} restored. Click Download to continue."
+            self.status_label.configure(text=msg)
+            self.log_message(msg)
+        if pending_links:
+            self._set_entry_text(" ".join(pending_links))
+            noun = "link" if len(pending_links) == 1 else "links"
+            self._set_link_feedback(
+                f"Restored {len(pending_links)} pending {noun}. Press Enter to load.",
+                is_error=False,
+            )
+            self._focus_restored_entry()
+            # CustomTkinter restores focus to root via after(1) when mainloop() maps on Windows
+            self.after(0, self._schedule_restored_entry_focus)
+
+    def _current_pending_links(self):
+        if self.is_loading:
+            return list(self._loading_urls)
+        try:
+            raw_text = self.url_entry.get()
+        except tk.TclError:
+            return []
+        return parse_links(raw_text)
+
+    def _serialize_queue_item(self, entry_item, redownload_keys):
+        key = entry_item['key']
+        entry = entry_item['entry']
+        var = self.video_list_vars.get(key)
+        checked = bool(var.get()) if var is not None else True
+        target = self.job_targets.get(key)
+        return {
+            'index': entry_item['index'],
+            'playlist': entry_item['playlist'],
+            'subdir': entry_item['subdir'],
+            'source_url': entry_item.get('source_url'),
+            'entry': {
+                'webpage_url': get_entry_url(entry),
+                'title': entry.get('title'),
+                'duration': _clean_duration(entry.get('duration')),
+            },
+            'checked': checked,
+            'redownload': key in redownload_keys,
+            'target': _serialize_target(target) if target is not None else None,
+        }
+
+    def _build_queue_snapshot(self):
+        with self.dl_cond:
+            finished_keys = self._finished_keys_locked()
+            redownload_keys = set(self.redownload_keys)
+        items = [
+            self._serialize_queue_item(entry_item, redownload_keys)
+            for entry_item in self.fetched_entries
+            if entry_item['key'] not in finished_keys
+        ]
+        pending_links = self._current_pending_links()
+        if not items and not pending_links:
+            return None
+        return {
+            'version': QUEUE_SCHEMA_VERSION,
+            'items': items,
+            'pending_links': pending_links,
+        }
+
+    def _schedule_queue_save(self):
+        if self._closing or self._queue_writer is None or self._queue_save_pending:
+            return
+        self._queue_save_pending = True
+        after_id = self.after(QUEUE_SAVE_DEBOUNCE_MS, self._flush_scheduled_queue_save)
+        if self._queue_save_pending:
+            self._queue_save_after_id = after_id
+
+    def _flush_scheduled_queue_save(self):
+        self._queue_save_pending = False
+        self._queue_save_after_id = None
+        if self._closing or self._queue_writer is None:
+            return
+        self._queue_writer.submit(self._build_queue_snapshot())
+
+    def _cancel_scheduled_queue_save(self):
+        self._queue_save_pending = False
+        after_id = self._queue_save_after_id
+        self._queue_save_after_id = None
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except (tk.TclError, AttributeError):
+                pass
+
+    def _release_queue_lock(self):
+        lock = self._queue_lock
+        self._queue_lock = None
+        if lock is not None:
+            lock.release()
+
+    def _finish_destroy(self, writer):
+        try:
+            with self.dl_cond:
+                self.cancel_event.set()
+                self.dl_cond.notify_all()
+            if writer is not None:
+                writer.close(timeout=QUEUE_CLOSE_TIMEOUT_S)
+        finally:
+            try:
+                if 'tk' in self.__dict__:
+                    super().destroy()
+            finally:
+                self._release_queue_lock()
+
+    def destroy(self):
+        if self._closing:
+            return
+        self._closing = True
+        writer = self._queue_writer
+        try:
+            self._cancel_scheduled_queue_save()
+            if writer is not None:
+                snapshot = self._build_queue_snapshot()
+                writer.submit(snapshot)
+        finally:
+            self._finish_destroy(writer)
+
     def log_message(self, message):
+        if self._closing:
+            return
+        if self._activity_log is not None:
+            self._activity_log.write(message)
         lines = str(message).splitlines() or [""]
 
         def _log():
+            if self._closing:
+                return
             self.log_buffer.extend(lines)
             if not self._settings_open or self.settings_log_box is None:
                 return
@@ -1854,6 +2327,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self.completed_keys.clear()
                 self.skipped_keys.clear()
                 self.redownload_keys.clear()
+            self.job_targets.clear()
+            self._session_changed_fields.clear()
             self._list_grid_row = 0
             self._list_last_group = None
             self._render_show_headers = len({(item['playlist'], item['subdir']) for item in items}) > 1
@@ -2025,6 +2500,8 @@ class YouTubeDownloaderApp(ctk.CTk):
 
             if selection_changed or status in ('done', 'skipped'):
                 self.update_action_buttons()
+            if status in ('done', 'failed', 'skipped', 'cancelled'):
+                self._schedule_queue_save()
         self.after(0, _update)
 
     def update_ui_safe(self, widget, **kwargs):
@@ -2077,6 +2554,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         self._load_token += 1
         token = self._load_token
         self.is_loading = True
+        self._loading_urls = list(urls_to_fetch)
         self._set_link_feedback("")
         if not downloading:
             label = "Loading link..." if len(urls_to_fetch) == 1 else f"Loading {len(urls_to_fetch)} links..."
@@ -2089,6 +2567,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             args=(urls_to_fetch, append, token, existing_snapshot),
             daemon=True,
         ).start()
+        self._schedule_queue_save()
 
     def fetch_process(self, urls, append=False, token=None, existing_entries=None):
         existing = list(existing_entries) if existing_entries is not None else (list(self.fetched_entries) if append else [])
@@ -2141,7 +2620,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
                 for i, entry in enumerate(entries):
                     items.append({'key': len(existing) + len(items), 'index': i + 1, 'entry': entry,
-                                  'playlist': playlist_title, 'subdir': subdir})
+                                  'playlist': playlist_title, 'subdir': subdir, 'source_url': url})
                 succeeded_urls.append(url)
                 self.log_message(f"Found {len(entries)} video(s) in: {playlist_title}")
 
@@ -2155,6 +2634,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             return
 
         self.is_loading = False
+        self._loading_urls = []
         with self.dl_cond:
             downloading = self.is_downloading
 
@@ -2164,6 +2644,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             if not downloading:
                 self.status_label.configure(text="Ready")
             self.update_action_buttons()
+            self._schedule_queue_save()
             return
 
         if not append:
@@ -2195,6 +2676,7 @@ class YouTubeDownloaderApp(ctk.CTk):
 
         self.populate_video_list(items, append=append)
         self.update_action_buttons()
+        self._schedule_queue_save()
 
     def _init_new_session_locked(self, max_parallel):
         """Reset per-session download counters for a new session. Caller must hold self.dl_cond."""
@@ -2202,6 +2684,7 @@ class YouTubeDownloaderApp(ctk.CTk):
         self.is_downloading = True
         self.workers_enabled = False
         self.list_finished = False
+        self._session_changed_fields.clear()
         self.job_queue.clear()
         self.queued_keys = set()
         self.logged_ytdlp_warnings.clear()
@@ -2247,6 +2730,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             self.log_message(f"Added {len(entries_to_download)} video(s) to the download queue.")
             self.update_action_buttons()
             self.refresh_progress()
+            self._schedule_queue_save()
             return
 
         self._set_total_progress(0)
@@ -2259,6 +2743,7 @@ class YouTubeDownloaderApp(ctk.CTk):
             target=self.download_process, args=(options, entries_to_download), daemon=True
         )
         self.download_thread.start()
+        self._schedule_queue_save()
 
     def start_download(self, specific_entries=None):
         save_dir = self._valid_save_dir()
@@ -2344,6 +2829,8 @@ class YouTubeDownloaderApp(ctk.CTk):
                 and key not in self.redownload_keys
             ]
             if ready:
+                for key, _ in ready:
+                    self.job_targets.pop(key, None)
                 self.redownload_keys.update(key for key, _ in ready)
             return ready
 
@@ -2362,7 +2849,8 @@ class YouTubeDownloaderApp(ctk.CTk):
     def enqueue_jobs_locked(self, entries, save_dir, options):
         """Add jobs to the shared queue. Caller must hold self.dl_cond."""
         for key, item in entries:
-            self.job_queue.append((key, item, save_dir, options))
+            job_save_dir, job_options = self.job_targets.setdefault(key, (save_dir, options))
+            self.job_queue.append((key, item, job_save_dir, job_options))
             self.queued_keys.add(key)
             self.total_selected += 1
         if self.workers_enabled:
@@ -2379,17 +2867,27 @@ class YouTubeDownloaderApp(ctk.CTk):
 
     def cancel_download(self):
         with self.dl_cond:
+            was_downloading = self.is_downloading
             self.cancel_event.set()
             cancelled_keys = [key for key, *_ in self.job_queue]
+            session_unfinished = (
+                self.queued_keys - self._finished_keys_locked() if was_downloading else set()
+            )
             self.job_queue.clear()
             self.dl_cond.notify_all()
+        remembered = dict(self._session_changed_fields)
+        self._session_changed_fields.clear()
+        if remembered:
+            self._apply_target_fields(session_unfinished, remembered)
         self._load_token += 1
         self.is_loading = False
+        self._loading_urls = []
         for key in cancelled_keys:
             self.update_video_status(key, 'cancelled')
         self.status_label.configure(text="Cancelling...")
         self.update_action_buttons()
         self.log_message("Cancelling download... Please wait.")
+        self._schedule_queue_save()
 
     def wait_before_retry(self, n):
         delay = min(2 ** n, RETRY_MAX_SLEEP)
@@ -2587,8 +3085,10 @@ class YouTubeDownloaderApp(ctk.CTk):
                 self._show_dialog_after_reset(lambda: messagebox.showerror("FFmpeg Missing", err))
                 return
 
+            with self.dl_cond:
+                precheck_options = self.job_queue[0][3] if self.job_queue else options
             self._pending_quality_error = None
-            quality_ok = self.check_quality_available(options, entries_to_dl)
+            quality_ok = self.check_quality_available(precheck_options, entries_to_dl)
             pending_quality_error = self._pending_quality_error
 
             if not quality_ok:
